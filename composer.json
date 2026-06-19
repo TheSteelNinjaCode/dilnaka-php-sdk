@@ -1,0 +1,46 @@
+{
+  "name": "dilnaka/dilnaka",
+  "description": "PHP SDK for Dilnaka file uploads",
+  "type": "library",
+  "license": "MIT",
+  "homepage": "https://dilnaka.storage.tsnc.tech",
+  "authors": [
+    {
+      "name": "Dilnaka"
+    }
+  ],
+  "keywords": [
+    "dilnaka",
+    "uploads",
+    "s3",
+    "presigned-url",
+    "sdk",
+    "php"
+  ],
+  "require": {
+    "php": "^8.1",
+    "guzzlehttp/guzzle": "^7.9",
+    "vlucas/phpdotenv": "^5.6"
+  },
+  "require-dev": {
+    "phpunit/phpunit": "^10.5"
+  },
+  "autoload": {
+    "psr-4": {
+      "Dilnaka\\": "src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Dilnaka\\Tests\\": "tests/"
+    }
+  },
+  "scripts": {
+    "test": "phpunit",
+    "check": [
+      "@test"
+    ]
+  },
+  "minimum-stability": "stable",
+  "prefer-stable": true
+}
