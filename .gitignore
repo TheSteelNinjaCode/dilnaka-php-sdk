@@ -1,7 +1,6 @@
 vendor/
 .env
 .env.*
-!.env.example
 .phpunit.cache/
 coverage/
 composer.phar
