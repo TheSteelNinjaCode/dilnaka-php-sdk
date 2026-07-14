@@ -162,6 +162,124 @@ final class DilnakaTest extends TestCase
         }
     }
 
+    public function testUploadUsesMultipartForLargeFiles(): void
+    {
+        $history = [];
+        $client = $this->makeClient([
+            new Response(200, [], json_encode([
+                'fileId' => 'file_big',
+                'fileKey' => 'uploads/big.bin',
+                'key' => 'uploads/big.bin',
+                'bucket' => 'bucket-a',
+                'uploadId' => 'upload-1',
+                'partSize' => 8,
+                'partCount' => 3,
+                'expiresIn' => 900,
+                'method' => 'PUT',
+            ], JSON_THROW_ON_ERROR)),
+            new Response(200, [], json_encode([
+                'fileId' => 'file_big',
+                'uploadId' => 'upload-1',
+                'parts' => [
+                    ['partNumber' => 1, 'uploadUrl' => 'https://s3.example.com/part-1', 'method' => 'PUT'],
+                    ['partNumber' => 2, 'uploadUrl' => 'https://s3.example.com/part-2', 'method' => 'PUT'],
+                    ['partNumber' => 3, 'uploadUrl' => 'https://s3.example.com/part-3', 'method' => 'PUT'],
+                ],
+                'expiresIn' => 900,
+            ], JSON_THROW_ON_ERROR)),
+            new Response(200, ['ETag' => '"etag-1"']),
+            new Response(200, ['ETag' => '"etag-2"']),
+            new Response(200, ['ETag' => '"etag-3"']),
+            new Response(200, [], json_encode(
+                $this->uploadedFilePayload(['fileId' => 'file_big', 'key' => 'uploads/big.bin', 'size' => 20]),
+                JSON_THROW_ON_ERROR,
+            )),
+        ], $history);
+        $directory = $this->temporaryDirectory();
+        $filePath = $directory . DIRECTORY_SEPARATOR . 'big.bin';
+        file_put_contents($filePath, '0123456789abcdefghij'); // 20 bytes -> 3 parts of size 8
+
+        try {
+            $uploaded = $client->upload($filePath, ['multipartThreshold' => 10]);
+
+            self::assertSame('file_big', $uploaded->id);
+            self::assertCount(6, $history);
+
+            $create = $history[0]['request'];
+            self::assertSame('POST', $create->getMethod());
+            self::assertSame('https://dilnaka.storage.tsnc.tech/v1/uploads/multipart/create', (string) $create->getUri());
+            self::assertSame(20, json_decode((string) $create->getBody(), true, 512, JSON_THROW_ON_ERROR)['size']);
+
+            $parts = $history[1]['request'];
+            self::assertSame('https://dilnaka.storage.tsnc.tech/v1/uploads/multipart/parts', (string) $parts->getUri());
+            self::assertSame([1, 2, 3], json_decode((string) $parts->getBody(), true, 512, JSON_THROW_ON_ERROR)['partNumbers']);
+
+            self::assertSame('https://s3.example.com/part-1', (string) $history[2]['request']->getUri());
+            self::assertSame('01234567', (string) $history[2]['request']->getBody());
+            self::assertSame('ghij', (string) $history[4]['request']->getBody());
+
+            $complete = $history[5]['request'];
+            self::assertSame('https://dilnaka.storage.tsnc.tech/v1/uploads/multipart/complete', (string) $complete->getUri());
+            self::assertSame([
+                'fileId' => 'file_big',
+                'parts' => [
+                    ['partNumber' => 1, 'etag' => '"etag-1"'],
+                    ['partNumber' => 2, 'etag' => '"etag-2"'],
+                    ['partNumber' => 3, 'etag' => '"etag-3"'],
+                ],
+            ], json_decode((string) $complete->getBody(), true, 512, JSON_THROW_ON_ERROR));
+        } finally {
+            $this->removeDirectory($directory);
+        }
+    }
+
+    public function testMultipartUploadAbortsOnPartFailure(): void
+    {
+        $history = [];
+        $client = $this->makeClientWithoutRetryDelay([
+            new Response(200, [], json_encode([
+                'fileId' => 'file_big',
+                'key' => 'uploads/big.bin',
+                'bucket' => 'bucket-a',
+                'uploadId' => 'upload-1',
+                'partSize' => 8,
+                'partCount' => 3,
+                'expiresIn' => 900,
+            ], JSON_THROW_ON_ERROR)),
+            new Response(200, [], json_encode([
+                'parts' => [
+                    ['partNumber' => 1, 'uploadUrl' => 'https://s3.example.com/part-1'],
+                    ['partNumber' => 2, 'uploadUrl' => 'https://s3.example.com/part-2'],
+                    ['partNumber' => 3, 'uploadUrl' => 'https://s3.example.com/part-3'],
+                ],
+            ], JSON_THROW_ON_ERROR)),
+            new Response(403, [], 'AccessDenied'),
+            new Response(200, [], json_encode(['parts' => [['partNumber' => 1, 'uploadUrl' => 'https://s3.example.com/part-1-retry']]], JSON_THROW_ON_ERROR)),
+            new Response(403, [], 'AccessDenied'),
+            new Response(200, [], json_encode(['parts' => [['partNumber' => 1, 'uploadUrl' => 'https://s3.example.com/part-1-retry2']]], JSON_THROW_ON_ERROR)),
+            new Response(403, [], 'AccessDenied'),
+            new Response(200, [], json_encode(
+                $this->uploadedFilePayload(['fileId' => 'file_big', 'status' => 'failed']),
+                JSON_THROW_ON_ERROR,
+            )),
+        ], $history);
+        $directory = $this->temporaryDirectory();
+        $filePath = $directory . DIRECTORY_SEPARATOR . 'big.bin';
+        file_put_contents($filePath, '0123456789abcdefghij');
+
+        try {
+            $client->upload($filePath, ['multipartThreshold' => 10]);
+            self::fail('Expected DilnakaApiException.');
+        } catch (DilnakaApiException $exception) {
+            self::assertStringContainsString('Part 1 upload failed with status 403', $exception->getMessage());
+            $abort = $history[count($history) - 1]['request'];
+            self::assertSame('https://dilnaka.storage.tsnc.tech/v1/uploads/multipart/abort', (string) $abort->getUri());
+            self::assertSame(['fileId' => 'file_big'], json_decode((string) $abort->getBody(), true, 512, JSON_THROW_ON_ERROR));
+        } finally {
+            $this->removeDirectory($directory);
+        }
+    }
+
     public function testListsFilesFromWrappedAndRawCollectionResponses(): void
     {
         $history = [];
@@ -275,6 +393,32 @@ final class DilnakaTest extends TestCase
             'timeout' => 25,
             'httpClient' => $httpClient,
         ]);
+    }
+
+    /**
+     * Build a client whose retry backoff is disabled so failure/retry paths run
+     * without real delays.
+     *
+     * @param list<Response> $responses
+     * @param array<int, array{request: RequestInterface}> $history
+     */
+    private function makeClientWithoutRetryDelay(array $responses, array &$history): Dilnaka
+    {
+        $mock = new MockHandler($responses);
+        $stack = HandlerStack::create($mock);
+        $stack->push(Middleware::history($history));
+        $httpClient = new Client(['handler' => $stack, 'http_errors' => false]);
+
+        return new class([
+            'apiKey' => 'dlk_dev_test_key',
+            'timeout' => 25,
+            'httpClient' => $httpClient,
+        ]) extends Dilnaka {
+            protected function sleepBetweenRetries(int $attempt): void
+            {
+                // no-op in tests
+            }
+        };
     }
 
     /**

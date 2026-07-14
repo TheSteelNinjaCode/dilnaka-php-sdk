@@ -4,6 +4,8 @@ PHP SDK for uploading files through the Dilnaka Upload API.
 
 The SDK reads configuration from explicit constructor options first, then environment variables. It requests a presigned S3 upload URL from your Dilnaka backend, uploads the file directly to S3, and calls the completion endpoint. The Dilnaka API base URL is fixed internally to `https://dilnaka.storage.tsnc.tech`.
 
+Small files use a single presigned `PUT`. Large files (at or above `multipartThreshold`, 100 MB by default) automatically use a resumable S3 multipart upload that streams the file in chunks and retries a failed part instead of discarding the whole transfer.
+
 ## Install
 
 ```bash
@@ -26,9 +28,15 @@ If you use a `.env` file, create it in your application project:
 ```env
 DILNAKA_API_KEY=dlk_dev_your_api_key_here
 DILNAKA_TIMEOUT=60
+DILNAKA_MULTIPART_THRESHOLD=104857600
+DILNAKA_UPLOAD_TIMEOUT=300
 ```
 
-`DILNAKA_TIMEOUT` defaults to `60`. The SDK always uses `https://dilnaka.storage.tsnc.tech` as its API base URL.
+The SDK always uses `https://dilnaka.storage.tsnc.tech` as its API base URL.
+
+- `DILNAKA_TIMEOUT` (default `60`): timeout in seconds for JSON API calls (presign, complete, list, etc.).
+- `DILNAKA_MULTIPART_THRESHOLD` (default `104857600`, i.e. 100 MB): files at or above this size use the multipart flow.
+- `DILNAKA_UPLOAD_TIMEOUT` (default `300`): per-request transfer timeout in seconds for the single `PUT` or each multipart part. This is deliberately larger than `DILNAKA_TIMEOUT` so large chunks over slow links do not time out.
 
 ## Basic upload
 
@@ -65,6 +73,40 @@ $uploaded = $client->upload('./avatar.png', [
 
 var_dump($uploaded);
 ```
+
+## Large file uploads
+
+`upload(...)` picks the transfer strategy automatically based on file size, so the
+call is identical for small and large files:
+
+```php
+<?php
+
+use Dilnaka\Dilnaka;
+
+$client = new Dilnaka();
+
+// Uses multipart automatically when the file is >= the threshold (100 MB default).
+$uploaded = $client->upload('./course-bundle.zip');
+echo $uploaded->id . PHP_EOL;
+echo $uploaded->status . PHP_EOL;
+```
+
+You can tune the behavior per call or per client:
+
+```php
+// Force multipart for anything over 25 MB and give each part 10 minutes.
+$uploaded = $client->upload('./course-bundle.zip', [
+    'multipartThreshold' => 25 * 1024 * 1024,
+    'uploadTimeout' => 600,
+]);
+```
+
+The lower-level multipart methods are also available if you need direct control:
+`createMultipartUpload(...)`, `presignMultipartParts(...)`,
+`completeMultipartUpload(...)`, and `abortMultipartUpload(...)` (plus the
+`create_multipart_upload(...)` style aliases). A failed multipart transfer is
+aborted automatically so it does not leave a dangling upload on the bucket.
 
 ## Request a file access URL
 
@@ -119,6 +161,10 @@ Available methods:
 - `upload($filePath, $options = [])`
 - `createPresignedUpload($filename, $contentType, $size, $folder = 'uploads', $metadata = null)`
 - `completeUpload($fileId)`
+- `createMultipartUpload($filename, $contentType, $size, $folder = 'uploads', $metadata = null)`
+- `presignMultipartParts($fileId, $partNumbers)`
+- `completeMultipartUpload($fileId, $parts)`
+- `abortMultipartUpload($fileId)`
 - `listFiles()`
 - `getFile($fileId)`
 - `getFileAccessUrl($fileId, $expiresIn = null)`
@@ -128,6 +174,10 @@ Python-style aliases are also available for migration convenience:
 
 - `create_presigned_upload(...)`
 - `complete_upload(...)`
+- `create_multipart_upload(...)`
+- `presign_multipart_parts(...)`
+- `complete_multipart_upload(...)`
+- `abort_multipart_upload(...)`
 - `list_files()`
 - `get_file(...)`
 - `get_file_access_url(...)`
@@ -140,6 +190,10 @@ The SDK expects your Caspian backend to expose:
 ```txt
 POST /v1/uploads/presign
 POST /v1/uploads/complete
+POST /v1/uploads/multipart/create
+POST /v1/uploads/multipart/parts
+POST /v1/uploads/multipart/complete
+POST /v1/uploads/multipart/abort
 GET  /v1/files
 GET  /v1/files/{file_id}
 GET  /v1/files/{file_id}/access-url
