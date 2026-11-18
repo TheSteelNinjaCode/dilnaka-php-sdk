@@ -24,17 +24,31 @@ final class Config
      */
     public const DEFAULT_UPLOAD_TIMEOUT = 300;
 
+    /**
+     * Multipart parts in flight at once. Each holds one part buffer in memory.
+     */
+    public const DEFAULT_UPLOAD_CONCURRENCY = 4;
+    public const MAX_UPLOAD_CONCURRENCY = 16;
+
+    /**
+     * Extra attempts for a JSON API call answered 429, 502, 503 or 504.
+     */
+    public const DEFAULT_MAX_RETRIES = 3;
+    public const MAX_MAX_RETRIES = 10;
+
     public function __construct(
         public readonly string $apiKey,
         public readonly string $baseUrl,
         public readonly int $timeout,
         public readonly int $multipartThreshold = self::DEFAULT_MULTIPART_THRESHOLD,
         public readonly int $uploadTimeout = self::DEFAULT_UPLOAD_TIMEOUT,
+        public readonly int $uploadConcurrency = self::DEFAULT_UPLOAD_CONCURRENCY,
+        public readonly int $maxRetries = self::DEFAULT_MAX_RETRIES,
     ) {
     }
 
     /**
-     * @param array{apiKey?: string, timeout?: int, envFile?: string, multipartThreshold?: int, uploadTimeout?: int} $options
+     * @param array{apiKey?: string, timeout?: int, envFile?: string, multipartThreshold?: int, uploadTimeout?: int, uploadConcurrency?: int, maxRetries?: int} $options
      */
     public static function load(array $options = []): self
     {
@@ -44,6 +58,16 @@ final class Config
         $timeout = self::resolveTimeout($options['timeout'] ?? null);
         $multipartThreshold = self::resolveMultipartThreshold($options['multipartThreshold'] ?? null);
         $uploadTimeout = self::resolveUploadTimeout($options['uploadTimeout'] ?? null);
+        $uploadConcurrency = self::resolveInteger(
+            $options['uploadConcurrency'] ?? null,
+            'DILNAKA_UPLOAD_CONCURRENCY',
+            self::DEFAULT_UPLOAD_CONCURRENCY,
+        );
+        $maxRetries = self::resolveInteger(
+            $options['maxRetries'] ?? null,
+            'DILNAKA_MAX_RETRIES',
+            self::DEFAULT_MAX_RETRIES,
+        );
 
         if (!$apiKey) {
             throw new DilnakaConfigException(
@@ -69,12 +93,24 @@ final class Config
             throw new DilnakaConfigException('uploadTimeout must be greater than 0.');
         }
 
+        if ($uploadConcurrency < 1 || $uploadConcurrency > self::MAX_UPLOAD_CONCURRENCY) {
+            throw new DilnakaConfigException(
+                'uploadConcurrency must be between 1 and ' . self::MAX_UPLOAD_CONCURRENCY . '.'
+            );
+        }
+
+        if ($maxRetries < 0 || $maxRetries > self::MAX_MAX_RETRIES) {
+            throw new DilnakaConfigException('maxRetries must be between 0 and ' . self::MAX_MAX_RETRIES . '.');
+        }
+
         return new self(
             apiKey: $apiKey,
             baseUrl: self::BASE_URL,
             timeout: $timeout,
             multipartThreshold: $multipartThreshold,
             uploadTimeout: $uploadTimeout,
+            uploadConcurrency: $uploadConcurrency,
+            maxRetries: $maxRetries,
         );
     }
 
@@ -143,6 +179,21 @@ final class Config
         }
 
         return (int) $normalizedUploadTimeout;
+    }
+
+    private static function resolveInteger(?int $explicit, string $envName, int $default): int
+    {
+        if ($explicit !== null) {
+            return $explicit;
+        }
+
+        $normalized = trim(self::env($envName) ?? (string) $default);
+
+        if (!preg_match('/^-?\d+$/', $normalized)) {
+            throw new DilnakaConfigException("{$envName} must be an integer.");
+        }
+
+        return (int) $normalized;
     }
 
     private static function env(string $key): ?string

@@ -167,4 +167,37 @@ final class ConfigTest extends TestCase
 
         rmdir($directory);
     }
+
+    public function testResolvesUploadConcurrencyAndMaxRetries(): void
+    {
+        $defaults = Config::load(['apiKey' => 'dlk_dev_test_key']);
+        self::assertSame(4, $defaults->uploadConcurrency);
+        self::assertSame(3, $defaults->maxRetries);
+
+        $explicit = Config::load(['apiKey' => 'dlk_dev_test_key', 'uploadConcurrency' => 8, 'maxRetries' => 0]);
+        self::assertSame(8, $explicit->uploadConcurrency);
+        self::assertSame(0, $explicit->maxRetries);
+
+        $_ENV['DILNAKA_UPLOAD_CONCURRENCY'] = '2';
+        $_ENV['DILNAKA_MAX_RETRIES'] = '5';
+        try {
+            $fromEnv = Config::load(['apiKey' => 'dlk_dev_test_key']);
+            self::assertSame(2, $fromEnv->uploadConcurrency);
+            self::assertSame(5, $fromEnv->maxRetries);
+        } finally {
+            unset($_ENV['DILNAKA_UPLOAD_CONCURRENCY'], $_ENV['DILNAKA_MAX_RETRIES']);
+        }
+    }
+
+    public function testRejectsInvalidUploadConcurrencyAndMaxRetries(): void
+    {
+        foreach ([['uploadConcurrency' => 0], ['uploadConcurrency' => 17], ['maxRetries' => -1], ['maxRetries' => 11]] as $options) {
+            try {
+                Config::load(['apiKey' => 'dlk_dev_test_key'] + $options);
+                self::fail('Expected DilnakaConfigException.');
+            } catch (DilnakaConfigException $exception) {
+                self::assertStringContainsString('must be between', $exception->getMessage());
+            }
+        }
+    }
 }

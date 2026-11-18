@@ -30,6 +30,8 @@ DILNAKA_API_KEY=dlk_dev_your_api_key_here
 DILNAKA_TIMEOUT=60
 DILNAKA_MULTIPART_THRESHOLD=104857600
 DILNAKA_UPLOAD_TIMEOUT=300
+DILNAKA_UPLOAD_CONCURRENCY=4
+DILNAKA_MAX_RETRIES=3
 ```
 
 The SDK always uses `https://dilnaka.storage.tsnc.tech` as its API base URL.
@@ -37,6 +39,10 @@ The SDK always uses `https://dilnaka.storage.tsnc.tech` as its API base URL.
 - `DILNAKA_TIMEOUT` (default `60`): timeout in seconds for JSON API calls (presign, complete, list, etc.).
 - `DILNAKA_MULTIPART_THRESHOLD` (default `104857600`, i.e. 100 MB): files at or above this size use the multipart flow.
 - `DILNAKA_UPLOAD_TIMEOUT` (default `300`): per-request transfer timeout in seconds for the single `PUT` or each multipart part. This is deliberately larger than `DILNAKA_TIMEOUT` so large chunks over slow links do not time out.
+- `DILNAKA_UPLOAD_CONCURRENCY` (default `4`, at most `16`): multipart parts uploaded at the same time. Each part in flight holds one part buffer in memory. Also the `uploadConcurrency` constructor option, or `concurrency` per `upload()` call.
+- `DILNAKA_MAX_RETRIES` (default `3`): extra attempts for a JSON API call answered `429` (waiting for the server's `Retry-After`) or `502`/`503`/`504` (with backoff). Other errors are never retried. Also the `maxRetries` constructor option.
+
+`listFiles()` returns the newest 100 files; pass a limit from 1 to 500, as in `listFiles(500)`, to ask for a different number.
 
 ## Basic upload
 
@@ -165,7 +171,7 @@ Available methods:
 - `presignMultipartParts($fileId, $partNumbers)`
 - `completeMultipartUpload($fileId, $parts)`
 - `abortMultipartUpload($fileId)`
-- `listFiles()`
+- `listFiles($limit = null)`
 - `getFile($fileId)`
 - `getFileAccessUrl($fileId, $expiresIn = null)`
 - `deleteFile($fileId)`
@@ -178,7 +184,7 @@ Python-style aliases are also available for migration convenience:
 - `presign_multipart_parts(...)`
 - `complete_multipart_upload(...)`
 - `abort_multipart_upload(...)`
-- `list_files()`
+- `list_files($limit = null)`
 - `get_file(...)`
 - `get_file_access_url(...)`
 - `delete_file(...)`

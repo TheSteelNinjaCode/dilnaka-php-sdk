@@ -12,7 +12,9 @@ use Dilnaka\Value\UploadedFile;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\Promise\EachPromise;
 use GuzzleHttp\Psr7\MimeType;
+use GuzzleHttp\Psr7\Utils;
 use Psr\Http\Message\ResponseInterface;
 
 /**
@@ -23,6 +25,17 @@ use Psr\Http\Message\ResponseInterface;
  */
 class Dilnaka
 {
+    /** The server accepts at most this many part numbers per presign call. */
+    private const MAX_PARTS_PER_PRESIGN = 500;
+
+    /** GET /v1/files caps `limit` here. */
+    private const MAX_LIST_LIMIT = 500;
+
+    private const RETRYABLE_STATUSES = [429, 502, 503, 504];
+
+    /** Longest wait (seconds) honoured from a Retry-After header or backoff step. */
+    private const MAX_RETRY_DELAY = 60.0;
+
     public readonly Config $config;
 
     private readonly ClientInterface $httpClient;
@@ -31,6 +44,10 @@ class Dilnaka
      *   apiKey?: string,
      *   timeout?: int,
      *   envFile?: string,
+     *   multipartThreshold?: int,
+     *   uploadTimeout?: int,
+     *   uploadConcurrency?: int,
+     *   maxRetries?: int,
      *   httpClient?: ClientInterface
      * } $options
      */
@@ -49,9 +66,10 @@ class Dilnaka
      * Small files use a single presigned PUT. Files at or above the multipart
      * threshold (100 MB by default) automatically use the resumable multipart
      * flow so large uploads stream in chunks and retry a failed part instead of
-     * discarding the whole transfer.
+     * discarding the whole transfer. `concurrency` parts (4 by default) upload
+     * at the same time.
      *
-     * @param array{folder?: string, contentType?: string, metadata?: array<string, mixed>, multipartThreshold?: int, uploadTimeout?: int} $options
+     * @param array{folder?: string, contentType?: string, metadata?: array<string, mixed>, multipartThreshold?: int, uploadTimeout?: int, concurrency?: int} $options
      */
     public function upload(string $filePath, array $options = []): UploadedFile
     {
@@ -73,6 +91,11 @@ class Dilnaka
         $metadata = $options['metadata'] ?? null;
         $threshold = $options['multipartThreshold'] ?? $this->config->multipartThreshold;
 
+        $concurrency = $options['concurrency'] ?? $this->config->uploadConcurrency;
+        if ($concurrency < 1) {
+            throw new \InvalidArgumentException('concurrency must be greater than 0.');
+        }
+
         if ($size >= $threshold) {
             return $this->multipartUpload(
                 filePath: $filePath,
@@ -82,6 +105,7 @@ class Dilnaka
                 folder: $folder,
                 metadata: $metadata,
                 partTimeout: $options['uploadTimeout'] ?? $this->config->uploadTimeout,
+                concurrency: $concurrency,
             );
         }
 
@@ -96,8 +120,11 @@ class Dilnaka
         $uploadHeaders = $presigned->headers;
         $uploadHeaders['Content-Type'] ??= $contentType;
 
-        $body = file_get_contents($filePath);
-        if ($body === false) {
+        // The body is a stream over the file, so Guzzle sends it from disk with a
+        // known Content-Length instead of holding the whole file in memory.
+        try {
+            $body = Utils::streamFor(Utils::tryFopen($filePath, 'rb'));
+        } catch (\RuntimeException) {
             throw new \RuntimeException("Unable to open file: {$filePath}");
         }
 
@@ -106,10 +133,12 @@ class Dilnaka
                 'headers' => $uploadHeaders,
                 'body' => $body,
                 'http_errors' => false,
-                'timeout' => $options['uploadTimeout'] ?? $this->config->timeout,
+                'timeout' => $options['uploadTimeout'] ?? $this->config->uploadTimeout,
             ]);
         } catch (GuzzleException $exception) {
             throw new DilnakaApiException($exception->getMessage(), $exception->getCode() ?: null);
+        } finally {
+            $body->close();
         }
 
         if (!in_array($uploadResponse->getStatusCode(), [200, 201, 204], true)) {
@@ -136,6 +165,7 @@ class Dilnaka
         string $folder,
         ?array $metadata,
         int $partTimeout,
+        int $concurrency,
     ): UploadedFile {
         $created = $this->createMultipartUpload(
             filename: $filename,
@@ -155,26 +185,7 @@ class Dilnaka
         }
 
         try {
-            $partNumbers = range(1, $created->partCount);
-            $partUrls = $this->presignMultipartParts($created->fileId, $partNumbers);
-
-            /** @var list<array{partNumber: int, etag: string}> $completedParts */
-            $completedParts = [];
-            foreach ($partNumbers as $partNumber) {
-                $chunk = fread($handle, $created->partSize);
-                if ($chunk === false || $chunk === '') {
-                    break;
-                }
-
-                $etag = $this->uploadPartWithRetry(
-                    fileId: $created->fileId,
-                    partNumber: $partNumber,
-                    uploadUrl: $partUrls[$partNumber] ?? null,
-                    chunk: $chunk,
-                    timeout: $partTimeout,
-                );
-                $completedParts[] = ['partNumber' => $partNumber, 'etag' => $etag];
-            }
+            $completedParts = $this->transferParts($handle, $created, $partTimeout, $concurrency);
 
             if ($completedParts === []) {
                 throw new DilnakaApiException('Refusing to complete an empty multipart upload.');
@@ -197,6 +208,150 @@ class Dilnaka
     }
 
     /**
+     * Upload every part, `$concurrency` at a time, and return them in order.
+     *
+     * Part URLs are presigned a small window at a time, shortly before they are
+     * used, so they cannot expire while earlier parts are still uploading. A
+     * part is only read from disk when a transfer slot is free, so memory stays
+     * bounded to `$concurrency` part buffers. A part whose first attempt fails
+     * pauses the window and is retried on its own with a fresh URL.
+     *
+     * @param resource $handle
+     * @return list<array{partNumber: int, etag: string}>
+     */
+    private function transferParts($handle, MultipartUpload $created, int $timeout, int $concurrency): array
+    {
+        $window = min($concurrency * 2, self::MAX_PARTS_PER_PRESIGN);
+        /** @var array<int, string> $etags */
+        $etags = [];
+        $endOfFile = false;
+
+        for ($first = 1; $first <= $created->partCount && !$endOfFile; $first += $window) {
+            $pending = range($first, min($first + $window - 1, $created->partCount));
+            $urls = $this->presignMultipartParts($created->fileId, $pending);
+
+            while ($pending !== [] && !$endOfFile) {
+                /** @var array<int, DilnakaApiException> $failed */
+                $failed = [];
+
+                $requests = function () use ($handle, $created, $timeout, $pending, $urls, &$failed, &$endOfFile): \Generator {
+                    foreach ($pending as $partNumber) {
+                        if ($failed !== []) {
+                            return;
+                        }
+
+                        $uploadUrl = $urls[$partNumber] ?? null;
+                        if ($uploadUrl === null || $uploadUrl === '') {
+                            $failed[$partNumber] = new DilnakaApiException(
+                                "Could not obtain an upload URL for part {$partNumber}."
+                            );
+
+                            return;
+                        }
+
+                        $chunk = $this->readPart($handle, $partNumber, $created->partSize);
+                        if ($chunk === '') {
+                            $endOfFile = true;
+
+                            return;
+                        }
+
+                        yield $partNumber => $this->httpClient->requestAsync('PUT', $uploadUrl, [
+                            'body' => $chunk,
+                            'http_errors' => false,
+                            'timeout' => $timeout,
+                        ]);
+                    }
+                };
+
+                (new EachPromise($requests(), [
+                    'concurrency' => $concurrency,
+                    'fulfilled' => function (ResponseInterface $response, int $partNumber) use (&$etags, &$failed): void {
+                        $result = $this->partResult($response, $partNumber);
+                        if (is_string($result)) {
+                            $etags[$partNumber] = $result;
+                        } else {
+                            $failed[$partNumber] = $result;
+                        }
+                    },
+                    'rejected' => function (mixed $reason, int $partNumber) use (&$failed): void {
+                        $failed[$partNumber] = $reason instanceof \Throwable
+                            ? new DilnakaApiException($reason->getMessage(), $reason->getCode() ?: null)
+                            : new DilnakaApiException("Part {$partNumber} upload failed.");
+                    },
+                ]))->promise()->wait();
+
+                ksort($failed);
+                foreach ($failed as $partNumber => $error) {
+                    $chunk = $this->readPart($handle, $partNumber, $created->partSize);
+                    if ($chunk === '') {
+                        throw $error;
+                    }
+
+                    $this->sleepBetweenRetries(1);
+                    $etags[$partNumber] = $this->uploadPartWithRetry(
+                        fileId: $created->fileId,
+                        partNumber: $partNumber,
+                        uploadUrl: null,
+                        chunk: $chunk,
+                        timeout: $timeout,
+                        maxAttempts: 2,
+                        lastError: $error,
+                    );
+                }
+
+                $pending = array_values(array_filter(
+                    $pending,
+                    static fn (int $partNumber): bool => !isset($etags[$partNumber]),
+                ));
+            }
+        }
+
+        ksort($etags);
+
+        $completedParts = [];
+        foreach ($etags as $partNumber => $etag) {
+            $completedParts[] = ['partNumber' => $partNumber, 'etag' => $etag];
+        }
+
+        return $completedParts;
+    }
+
+    /**
+     * @param resource $handle
+     */
+    private function readPart($handle, int $partNumber, int $partSize): string
+    {
+        $chunk = stream_get_contents($handle, $partSize, ($partNumber - 1) * $partSize);
+
+        return $chunk === false ? '' : $chunk;
+    }
+
+    /**
+     * The part's ETag, or the error its response amounts to.
+     */
+    private function partResult(ResponseInterface $response, int $partNumber): string|DilnakaApiException
+    {
+        if (!in_array($response->getStatusCode(), [200, 201, 204], true)) {
+            return new DilnakaApiException(
+                "Part {$partNumber} upload failed with status {$response->getStatusCode()}.",
+                $response->getStatusCode(),
+                (string) $response->getBody(),
+            );
+        }
+
+        $etag = trim($response->getHeaderLine('ETag'));
+        if ($etag === '') {
+            return new DilnakaApiException(
+                "Storage did not return an ETag for part {$partNumber}.",
+                $response->getStatusCode(),
+            );
+        }
+
+        return $etag;
+    }
+
+    /**
      * Upload a single part, re-presigning and retrying on failure or expiry.
      */
     private function uploadPartWithRetry(
@@ -206,9 +361,8 @@ class Dilnaka
         string $chunk,
         int $timeout,
         int $maxAttempts = 3,
+        ?DilnakaApiException $lastError = null,
     ): string {
-        $lastError = null;
-
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
             if ($uploadUrl === null || $uploadUrl === '') {
                 $represigned = $this->presignMultipartParts($fileId, [$partNumber]);
@@ -231,24 +385,13 @@ class Dilnaka
             }
 
             if ($response !== null) {
-                if (in_array($response->getStatusCode(), [200, 201, 204], true)) {
-                    $etag = $response->getHeaderLine('ETag');
-                    if ($etag === '') {
-                        $etag = $response->getHeaderLine('Etag');
-                    }
-                    if ($etag !== '') {
-                        return trim($etag);
-                    }
-                    $lastError = new DilnakaApiException(
-                        "Storage did not return an ETag for part {$partNumber}.",
-                        $response->getStatusCode(),
-                    );
-                } else {
-                    $lastError = new DilnakaApiException(
-                        "Part {$partNumber} upload failed with status {$response->getStatusCode()}.",
-                        $response->getStatusCode(),
-                        (string) $response->getBody(),
-                    );
+                $result = $this->partResult($response, $partNumber);
+                if (is_string($result)) {
+                    return $result;
+                }
+
+                $lastError = $result;
+                if (!in_array($response->getStatusCode(), [200, 201, 204], true)) {
                     // A 403 is most often an expired presigned URL; re-presign.
                     $uploadUrl = null;
                 }
@@ -267,7 +410,17 @@ class Dilnaka
      */
     protected function sleepBetweenRetries(int $attempt): void
     {
-        usleep(min(2 ** ($attempt - 1), 5) * 1_000_000);
+        $this->pause((float) min(2 ** ($attempt - 1), 5));
+    }
+
+    /**
+     * Wait `$seconds`. Overridable so tests can skip real delays.
+     */
+    protected function pause(float $seconds): void
+    {
+        if ($seconds > 0) {
+            usleep((int) round($seconds * 1_000_000));
+        }
     }
 
     /**
@@ -357,6 +510,12 @@ class Dilnaka
             throw new \InvalidArgumentException('partNumbers must not be empty.');
         }
 
+        if (count($partNumbers) > self::MAX_PARTS_PER_PRESIGN) {
+            throw new \InvalidArgumentException(
+                'partNumbers must not hold more than ' . self::MAX_PARTS_PER_PRESIGN . ' entries.'
+            );
+        }
+
         $data = $this->post('/v1/uploads/multipart/parts', [
             'fileId' => $normalizedFileId,
             'partNumbers' => array_values($partNumbers),
@@ -429,11 +588,25 @@ class Dilnaka
     }
 
     /**
+     * List the newest files. The server returns 100 by default; pass `$limit`
+     * (1 to 500) to ask for a different number.
+     *
      * @return list<UploadedFile>
      */
-    public function listFiles(): array
+    public function listFiles(?int $limit = null): array
     {
-        $data = $this->get('/v1/files');
+        $query = '';
+        if ($limit !== null) {
+            if ($limit < 1 || $limit > self::MAX_LIST_LIMIT) {
+                throw new \InvalidArgumentException(
+                    'limit must be between 1 and ' . self::MAX_LIST_LIMIT . '.'
+                );
+            }
+
+            $query = '?' . http_build_query(['limit' => $limit]);
+        }
+
+        $data = $this->get('/v1/files' . $query);
         $items = array_is_list($data) ? $data : ($data['files'] ?? []);
 
         if (!is_array($items)) {
@@ -445,7 +618,7 @@ class Dilnaka
 
     public function getFile(string $fileId): UploadedFile
     {
-        return $this->uploadedFileFromResponse($this->get("/v1/files/{$fileId}"));
+        return $this->uploadedFileFromResponse($this->get('/v1/files/' . rawurlencode($fileId)));
     }
 
     public function getFileAccessUrl(string $fileId, ?int $expiresIn = null): FileAccessUrl
@@ -465,7 +638,7 @@ class Dilnaka
         }
 
         return $this->fileAccessUrlFromResponse(
-            $this->get("/v1/files/{$normalizedFileId}/access-url{$query}")
+            $this->get('/v1/files/' . rawurlencode($normalizedFileId) . "/access-url{$query}")
         );
     }
 
@@ -474,7 +647,7 @@ class Dilnaka
      */
     public function deleteFile(string $fileId): array
     {
-        return $this->delete("/v1/files/{$fileId}");
+        return $this->delete('/v1/files/' . rawurlencode($fileId));
     }
 
     /**
@@ -533,9 +706,9 @@ class Dilnaka
     /**
      * @return list<UploadedFile>
      */
-    public function list_files(): array
+    public function list_files(?int $limit = null): array
     {
-        return $this->listFiles();
+        return $this->listFiles($limit);
     }
 
     public function get_file(string $fileId): UploadedFile
@@ -652,22 +825,59 @@ class Dilnaka
     }
 
     /**
+     * Send a JSON API call. A 429 (rate limited) or 502/503/504 (gateway or
+     * overload) answer is retried up to `maxRetries` times, waiting for the
+     * server's Retry-After when it sends one. No other status is retried.
+     *
      * @param array<string, mixed> $options
      * @return array<string, mixed>
      */
     private function send(string $method, string $url, array $options = []): array
     {
-        try {
-            $response = $this->httpClient->request($method, $url, array_replace_recursive([
-                'headers' => $this->headers(),
-                'http_errors' => false,
-                'timeout' => $this->config->timeout,
-            ], $options));
-        } catch (GuzzleException $exception) {
-            throw new DilnakaApiException($exception->getMessage(), $exception->getCode() ?: null);
+        for ($retry = 0; ; $retry++) {
+            try {
+                $response = $this->httpClient->request($method, $url, array_replace_recursive([
+                    'headers' => $this->headers(),
+                    'http_errors' => false,
+                    'timeout' => $this->config->timeout,
+                ], $options));
+            } catch (GuzzleException $exception) {
+                throw new DilnakaApiException($exception->getMessage(), $exception->getCode() ?: null);
+            }
+
+            if (
+                $retry < $this->config->maxRetries
+                && in_array($response->getStatusCode(), self::RETRYABLE_STATUSES, true)
+            ) {
+                $this->pause(self::retryDelay($response->getHeaderLine('Retry-After'), $retry));
+
+                continue;
+            }
+
+            return $this->parseResponse($response);
+        }
+    }
+
+    /**
+     * Seconds to wait before retry number `$retry` (0-based). Honours
+     * Retry-After (delta-seconds or an HTTP date); otherwise backs off 0.5 s,
+     * 1 s, 2 s, ...
+     */
+    private static function retryDelay(string $retryAfter, int $retry): float
+    {
+        $value = trim($retryAfter);
+        if ($value !== '') {
+            if (is_numeric($value)) {
+                return min(max((float) $value, 0.0), self::MAX_RETRY_DELAY);
+            }
+
+            $timestamp = strtotime($value);
+            if ($timestamp !== false) {
+                return min(max((float) ($timestamp - time()), 0.0), self::MAX_RETRY_DELAY);
+            }
         }
 
-        return $this->parseResponse($response);
+        return min(0.5 * (2 ** $retry), self::MAX_RETRY_DELAY);
     }
 
     /**
