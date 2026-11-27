@@ -7,69 +7,66 @@ namespace Dilnaka;
 use Dilnaka\Exception\DilnakaConfigException;
 use Dotenv\Dotenv;
 
+/**
+ * Client settings. Each one resolves from the explicit option, then the
+ * process environment, then `.env`, then its default.
+ */
 final class Config
 {
     public const BASE_URL = 'https://dilnaka.storage.tsnc.tech';
 
-    /**
-     * Files at or above this size use the resumable multipart upload flow
-     * instead of a single presigned PUT.
-     */
-    public const DEFAULT_MULTIPART_THRESHOLD = 100 * 1024 * 1024;
+    /** Seconds allowed for each JSON API call. */
+    public const DEFAULT_TIMEOUT = 60;
 
-    /**
-     * Per-request transfer timeout (seconds) for the single PUT or each
-     * multipart part. Decoupled from the JSON API timeout so large chunks over
-     * slow links do not time out.
-     */
+    /** Seconds allowed for the single PUT or each multipart part PUT. */
     public const DEFAULT_UPLOAD_TIMEOUT = 300;
 
-    /**
-     * Multipart parts in flight at once. Each holds one part buffer in memory.
-     */
+    /** Files at or above this many bytes use a resumable multipart upload. */
+    public const DEFAULT_MULTIPART_THRESHOLD = 16 * 1024 * 1024;
+
+    /** Multipart parts in flight at once; each holds one part buffer. */
     public const DEFAULT_UPLOAD_CONCURRENCY = 4;
     public const MAX_UPLOAD_CONCURRENCY = 16;
 
-    /**
-     * Extra attempts for a JSON API call answered 429, 502, 503 or 504.
-     */
+    /** Extra attempts for a JSON API call answered 429, 502, 503 or 504. */
     public const DEFAULT_MAX_RETRIES = 3;
     public const MAX_MAX_RETRIES = 10;
+
+    /** Extra attempts for a part PUT after a network error, 408, 429 or 5xx. */
+    public const DEFAULT_PART_RETRIES = 5;
+    public const MAX_PART_RETRIES = 10;
 
     public function __construct(
         public readonly string $apiKey,
         public readonly string $baseUrl,
         public readonly int $timeout,
-        public readonly int $multipartThreshold = self::DEFAULT_MULTIPART_THRESHOLD,
-        public readonly int $uploadTimeout = self::DEFAULT_UPLOAD_TIMEOUT,
-        public readonly int $uploadConcurrency = self::DEFAULT_UPLOAD_CONCURRENCY,
-        public readonly int $maxRetries = self::DEFAULT_MAX_RETRIES,
+        public readonly int $uploadTimeout,
+        public readonly int $multipartThreshold,
+        public readonly int $uploadConcurrency,
+        public readonly int $maxRetries,
+        public readonly int $partRetries,
     ) {
     }
 
     /**
-     * @param array{apiKey?: string, timeout?: int, envFile?: string, multipartThreshold?: int, uploadTimeout?: int, uploadConcurrency?: int, maxRetries?: int} $options
+     * @param array{
+     *   apiKey?: string,
+     *   timeout?: int,
+     *   uploadTimeout?: int,
+     *   multipartThreshold?: int,
+     *   uploadConcurrency?: int,
+     *   maxRetries?: int,
+     *   partRetries?: int,
+     *   envFile?: string
+     * } $options
      */
     public static function load(array $options = []): self
     {
         self::loadEnvFile($options['envFile'] ?? null);
 
         $apiKey = $options['apiKey'] ?? self::env('DILNAKA_API_KEY');
-        $timeout = self::resolveTimeout($options['timeout'] ?? null);
-        $multipartThreshold = self::resolveMultipartThreshold($options['multipartThreshold'] ?? null);
-        $uploadTimeout = self::resolveUploadTimeout($options['uploadTimeout'] ?? null);
-        $uploadConcurrency = self::resolveInteger(
-            $options['uploadConcurrency'] ?? null,
-            'DILNAKA_UPLOAD_CONCURRENCY',
-            self::DEFAULT_UPLOAD_CONCURRENCY,
-        );
-        $maxRetries = self::resolveInteger(
-            $options['maxRetries'] ?? null,
-            'DILNAKA_MAX_RETRIES',
-            self::DEFAULT_MAX_RETRIES,
-        );
 
-        if (!$apiKey) {
+        if ($apiKey === null || $apiKey === '') {
             throw new DilnakaConfigException(
                 'Missing Dilnaka API key. Set DILNAKA_API_KEY in .env or pass apiKey to Dilnaka.'
             );
@@ -81,47 +78,57 @@ final class Config
             );
         }
 
-        if ($timeout <= 0) {
-            throw new DilnakaConfigException('timeout must be greater than 0.');
-        }
+        $timeout = self::resolveInteger($options, 'timeout', 'DILNAKA_TIMEOUT', self::DEFAULT_TIMEOUT);
+        $uploadTimeout = self::resolveInteger(
+            $options,
+            'uploadTimeout',
+            'DILNAKA_UPLOAD_TIMEOUT',
+            self::DEFAULT_UPLOAD_TIMEOUT,
+        );
+        $multipartThreshold = self::resolveInteger(
+            $options,
+            'multipartThreshold',
+            'DILNAKA_MULTIPART_THRESHOLD',
+            self::DEFAULT_MULTIPART_THRESHOLD,
+        );
+        $uploadConcurrency = self::resolveInteger(
+            $options,
+            'uploadConcurrency',
+            'DILNAKA_UPLOAD_CONCURRENCY',
+            self::DEFAULT_UPLOAD_CONCURRENCY,
+        );
+        $maxRetries = self::resolveInteger($options, 'maxRetries', 'DILNAKA_MAX_RETRIES', self::DEFAULT_MAX_RETRIES);
+        $partRetries = self::resolveInteger(
+            $options,
+            'partRetries',
+            'DILNAKA_PART_RETRIES',
+            self::DEFAULT_PART_RETRIES,
+        );
 
-        if ($multipartThreshold <= 0) {
-            throw new DilnakaConfigException('multipartThreshold must be greater than 0.');
-        }
-
-        if ($uploadTimeout <= 0) {
-            throw new DilnakaConfigException('uploadTimeout must be greater than 0.');
-        }
-
-        if ($uploadConcurrency < 1 || $uploadConcurrency > self::MAX_UPLOAD_CONCURRENCY) {
-            throw new DilnakaConfigException(
-                'uploadConcurrency must be between 1 and ' . self::MAX_UPLOAD_CONCURRENCY . '.'
-            );
-        }
-
-        if ($maxRetries < 0 || $maxRetries > self::MAX_MAX_RETRIES) {
-            throw new DilnakaConfigException('maxRetries must be between 0 and ' . self::MAX_MAX_RETRIES . '.');
-        }
+        self::requirePositive('timeout', $timeout);
+        self::requirePositive('uploadTimeout', $uploadTimeout);
+        self::requirePositive('multipartThreshold', $multipartThreshold);
+        self::requireBetween('uploadConcurrency', $uploadConcurrency, 1, self::MAX_UPLOAD_CONCURRENCY);
+        self::requireBetween('maxRetries', $maxRetries, 0, self::MAX_MAX_RETRIES);
+        self::requireBetween('partRetries', $partRetries, 0, self::MAX_PART_RETRIES);
 
         return new self(
             apiKey: $apiKey,
             baseUrl: self::BASE_URL,
             timeout: $timeout,
-            multipartThreshold: $multipartThreshold,
             uploadTimeout: $uploadTimeout,
+            multipartThreshold: $multipartThreshold,
             uploadConcurrency: $uploadConcurrency,
             maxRetries: $maxRetries,
+            partRetries: $partRetries,
         );
     }
 
     private static function loadEnvFile(?string $envFile): void
     {
         if ($envFile !== null) {
-            $directory = dirname($envFile);
-            $filename = basename($envFile);
-
             if (is_file($envFile)) {
-                Dotenv::createImmutable($directory, $filename)->safeLoad();
+                Dotenv::createImmutable(dirname($envFile), basename($envFile))->safeLoad();
             }
 
             return;
@@ -133,67 +140,44 @@ final class Config
         }
     }
 
-    private static function resolveTimeout(?int $explicitTimeout): int
+    /**
+     * @param array<string, mixed> $options
+     */
+    private static function resolveInteger(array $options, string $option, string $envName, int $default): int
     {
-        if ($explicitTimeout !== null) {
-            return $explicitTimeout;
+        if (isset($options[$option])) {
+            if (!is_int($options[$option])) {
+                throw new DilnakaConfigException("{$option} must be an integer.");
+            }
+
+            return $options[$option];
         }
 
-        $rawTimeout = self::env('DILNAKA_TIMEOUT') ?? '60';
-        $normalizedTimeout = trim($rawTimeout);
-
-        if (!preg_match('/^-?\d+$/', $normalizedTimeout)) {
-            throw new DilnakaConfigException('DILNAKA_TIMEOUT must be an integer.');
+        $raw = self::env($envName);
+        if ($raw === null) {
+            return $default;
         }
 
-        return (int) $normalizedTimeout;
-    }
-
-    private static function resolveMultipartThreshold(?int $explicitThreshold): int
-    {
-        if ($explicitThreshold !== null) {
-            return $explicitThreshold;
-        }
-
-        $rawThreshold = self::env('DILNAKA_MULTIPART_THRESHOLD') ?? (string) self::DEFAULT_MULTIPART_THRESHOLD;
-        $normalizedThreshold = trim($rawThreshold);
-
-        if (!preg_match('/^-?\d+$/', $normalizedThreshold)) {
-            throw new DilnakaConfigException('DILNAKA_MULTIPART_THRESHOLD must be an integer.');
-        }
-
-        return (int) $normalizedThreshold;
-    }
-
-    private static function resolveUploadTimeout(?int $explicitUploadTimeout): int
-    {
-        if ($explicitUploadTimeout !== null) {
-            return $explicitUploadTimeout;
-        }
-
-        $rawUploadTimeout = self::env('DILNAKA_UPLOAD_TIMEOUT') ?? (string) self::DEFAULT_UPLOAD_TIMEOUT;
-        $normalizedUploadTimeout = trim($rawUploadTimeout);
-
-        if (!preg_match('/^-?\d+$/', $normalizedUploadTimeout)) {
-            throw new DilnakaConfigException('DILNAKA_UPLOAD_TIMEOUT must be an integer.');
-        }
-
-        return (int) $normalizedUploadTimeout;
-    }
-
-    private static function resolveInteger(?int $explicit, string $envName, int $default): int
-    {
-        if ($explicit !== null) {
-            return $explicit;
-        }
-
-        $normalized = trim(self::env($envName) ?? (string) $default);
-
+        $normalized = trim($raw);
         if (!preg_match('/^-?\d+$/', $normalized)) {
             throw new DilnakaConfigException("{$envName} must be an integer.");
         }
 
         return (int) $normalized;
+    }
+
+    private static function requirePositive(string $name, int $value): void
+    {
+        if ($value <= 0) {
+            throw new DilnakaConfigException("{$name} must be greater than 0.");
+        }
+    }
+
+    private static function requireBetween(string $name, int $value, int $min, int $max): void
+    {
+        if ($value < $min || $value > $max) {
+            throw new DilnakaConfigException("{$name} must be between {$min} and {$max}.");
+        }
     }
 
     private static function env(string $key): ?string

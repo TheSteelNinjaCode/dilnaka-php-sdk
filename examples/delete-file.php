@@ -11,4 +11,4 @@ $client = new Dilnaka();
 $fileId = 'maext0cfjsquw2mu9o597fb9';
 $result = $client->deleteFile($fileId);
 
-print_r($result);
+echo ($result->deleted ? 'Deleted' : 'Not deleted') . " {$result->fileId} ({$result->file->key})" . PHP_EOL;

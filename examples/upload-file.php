@@ -5,11 +5,15 @@ declare(strict_types=1);
 require __DIR__ . '/../vendor/autoload.php';
 
 use Dilnaka\Dilnaka;
+use Dilnaka\Value\UploadProgress;
 
 $client = new Dilnaka();
 
 $uploaded = $client->upload('./test-upload.txt', [
     'folder' => 'uploads',
+    'onProgress' => function (UploadProgress $progress): void {
+        echo "  {$progress->uploadedBytes} / {$progress->totalBytes} bytes" . PHP_EOL;
+    },
 ]);
 
 echo 'Uploaded file:' . PHP_EOL;

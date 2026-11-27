@@ -10,194 +10,184 @@ use PHPUnit\Framework\TestCase;
 
 final class ConfigTest extends TestCase
 {
+    /** Setting => [environment variable, default, a valid non-default value]. */
+    private const SETTINGS = [
+        'timeout' => ['DILNAKA_TIMEOUT', 60, 45],
+        'uploadTimeout' => ['DILNAKA_UPLOAD_TIMEOUT', 300, 600],
+        'multipartThreshold' => ['DILNAKA_MULTIPART_THRESHOLD', 16 * 1024 * 1024, 1024],
+        'uploadConcurrency' => ['DILNAKA_UPLOAD_CONCURRENCY', 4, 8],
+        'maxRetries' => ['DILNAKA_MAX_RETRIES', 3, 7],
+        'partRetries' => ['DILNAKA_PART_RETRIES', 5, 2],
+    ];
+
+    private string $directory;
+
+    protected function setUp(): void
+    {
+        $this->clearDilnakaEnv();
+        $this->directory = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'dilnaka-php-' . bin2hex(random_bytes(8));
+        mkdir($this->directory);
+    }
+
     protected function tearDown(): void
     {
         $this->clearDilnakaEnv();
-    }
-
-    public function testReadsValuesFromEnvFile(): void
-    {
-        $this->clearDilnakaEnv();
-        $directory = $this->temporaryDirectory();
-        $envFile = $directory . DIRECTORY_SEPARATOR . '.env.test';
-        file_put_contents($envFile, implode(PHP_EOL, [
-            'DILNAKA_API_KEY=dlk_dev_from_env',
-            'DILNAKA_TIMEOUT=45',
-        ]));
-
-        try {
-            $config = Config::load(['envFile' => $envFile]);
-
-            self::assertSame('dlk_dev_from_env', $config->apiKey);
-            self::assertSame(Config::BASE_URL, $config->baseUrl);
-            self::assertSame(45, $config->timeout);
-        } finally {
-            $this->removeDirectory($directory);
+        foreach (scandir($this->directory) ?: [] as $entry) {
+            if ($entry !== '.' && $entry !== '..') {
+                unlink($this->directory . DIRECTORY_SEPARATOR . $entry);
+            }
         }
+        rmdir($this->directory);
     }
 
-    public function testPrefersExplicitApiKeyAndTimeoutOverEnvFile(): void
+    public function testDefaults(): void
     {
-        $this->clearDilnakaEnv();
-        $directory = $this->temporaryDirectory();
-        $envFile = $directory . DIRECTORY_SEPARATOR . '.env.test';
-        file_put_contents($envFile, implode(PHP_EOL, [
-            'DILNAKA_API_KEY=dlk_dev_from_env',
-            'DILNAKA_TIMEOUT=45',
-        ]));
+        $config = Config::load(['apiKey' => 'dlk_dev_direct', 'envFile' => $this->missingEnvFile()]);
 
-        try {
-            $config = Config::load([
-                'apiKey' => 'dlk_live_explicit',
-                'timeout' => 99,
+        self::assertSame('https://dilnaka.storage.tsnc.tech', $config->baseUrl);
+        foreach (self::SETTINGS as $setting => [, $default]) {
+            self::assertSame($default, $config->{$setting}, $setting);
+        }
+        self::assertSame(16_777_216, Config::DEFAULT_MULTIPART_THRESHOLD);
+    }
+
+    public function testEachSettingResolvesOptionThenEnvironmentThenEnvFileThenDefault(): void
+    {
+        foreach (self::SETTINGS as $setting => [$env, $default, $value]) {
+            $this->clearDilnakaEnv();
+            $envFile = $this->envFile([$env => $value + 1]);
+
+            // .env over the default
+            self::assertSame($value + 1, Config::load(['apiKey' => 'dlk_dev_k', 'envFile' => $envFile])->{$setting}, $setting);
+
+            // process environment over .env
+            $this->clearDilnakaEnv();
+            $_ENV[$env] = (string) $value;
+            self::assertSame($value, Config::load(['apiKey' => 'dlk_dev_k', 'envFile' => $envFile])->{$setting}, $setting);
+
+            // explicit option over both
+            self::assertSame($default, Config::load([
+                'apiKey' => 'dlk_dev_k',
                 'envFile' => $envFile,
-            ]);
-
-            self::assertSame('dlk_live_explicit', $config->apiKey);
-            self::assertSame(Config::BASE_URL, $config->baseUrl);
-            self::assertSame(99, $config->timeout);
-        } finally {
-            $this->removeDirectory($directory);
+                $setting => $default,
+            ])->{$setting}, $setting);
         }
     }
 
-    public function testPrefersExistingEnvironmentOverEnvFile(): void
+    public function testApiKeyPrecedence(): void
     {
+        $envFile = $this->envFile(['DILNAKA_API_KEY' => 'dlk_dev_from_env_file']);
+
+        self::assertSame('dlk_dev_from_env_file', Config::load(['envFile' => $envFile])->apiKey);
+
         $this->clearDilnakaEnv();
         $_ENV['DILNAKA_API_KEY'] = 'dlk_live_from_process_env';
-        $_ENV['DILNAKA_TIMEOUT'] = '90';
+        self::assertSame('dlk_live_from_process_env', Config::load(['envFile' => $envFile])->apiKey);
 
-        $directory = $this->temporaryDirectory();
-        $envFile = $directory . DIRECTORY_SEPARATOR . '.env.test';
-        file_put_contents($envFile, implode(PHP_EOL, [
-            'DILNAKA_API_KEY=dlk_dev_from_env_file',
-            'DILNAKA_TIMEOUT=45',
-        ]));
-
-        try {
-            $config = Config::load(['envFile' => $envFile]);
-
-            self::assertSame('dlk_live_from_process_env', $config->apiKey);
-            self::assertSame(Config::BASE_URL, $config->baseUrl);
-            self::assertSame(90, $config->timeout);
-        } finally {
-            $this->removeDirectory($directory);
-        }
-    }
-
-    public function testUsesDefaultBaseUrlAndTimeout(): void
-    {
-        $this->clearDilnakaEnv();
-
-        $config = Config::load([
-            'apiKey' => 'dlk_dev_direct',
-            'envFile' => 'C:/missing/.env',
-        ]);
-
-        self::assertSame(Config::BASE_URL, $config->baseUrl);
-        self::assertSame(60, $config->timeout);
+        self::assertSame('dlk_live_explicit', Config::load(['apiKey' => 'dlk_live_explicit', 'envFile' => $envFile])->apiKey);
     }
 
     public function testRequiresApiKey(): void
     {
-        $this->clearDilnakaEnv();
-
         $this->expectException(DilnakaConfigException::class);
         $this->expectExceptionMessage('Missing Dilnaka API key. Set DILNAKA_API_KEY in .env or pass apiKey to Dilnaka.');
 
-        Config::load(['envFile' => 'C:/missing/.env']);
+        Config::load(['envFile' => $this->missingEnvFile()]);
     }
 
     public function testRejectsInvalidApiKeyFormat(): void
     {
-        $this->clearDilnakaEnv();
-
         $this->expectException(DilnakaConfigException::class);
         $this->expectExceptionMessage('Invalid Dilnaka API key format. Expected key starting with dlk_dev_ or dlk_live_.');
 
-        Config::load(['apiKey' => 'not-a-dilnaka-key']);
+        Config::load(['apiKey' => 'not-a-dilnaka-key', 'envFile' => $this->missingEnvFile()]);
     }
 
-    public function testRejectsNonIntegerTimeout(): void
+    public function testBounds(): void
     {
-        $this->clearDilnakaEnv();
-        $_ENV['DILNAKA_TIMEOUT'] = 'abc';
+        $valid = [
+            ['timeout', 1], ['uploadTimeout', 1], ['multipartThreshold', 1],
+            ['uploadConcurrency', 1], ['uploadConcurrency', 16],
+            ['maxRetries', 0], ['maxRetries', 10],
+            ['partRetries', 0], ['partRetries', 10],
+        ];
+        foreach ($valid as [$setting, $value]) {
+            $config = Config::load(['apiKey' => 'dlk_dev_k', 'envFile' => $this->missingEnvFile(), $setting => $value]);
+            self::assertSame($value, $config->{$setting});
+        }
 
-        $this->expectException(DilnakaConfigException::class);
-        $this->expectExceptionMessage('DILNAKA_TIMEOUT must be an integer.');
-
-        Config::load(['apiKey' => 'dlk_dev_direct']);
+        $invalid = [
+            ['timeout', 0, 'timeout must be greater than 0.'],
+            ['uploadTimeout', -1, 'uploadTimeout must be greater than 0.'],
+            ['multipartThreshold', 0, 'multipartThreshold must be greater than 0.'],
+            ['uploadConcurrency', 0, 'uploadConcurrency must be between 1 and 16.'],
+            ['uploadConcurrency', 17, 'uploadConcurrency must be between 1 and 16.'],
+            ['maxRetries', -1, 'maxRetries must be between 0 and 10.'],
+            ['maxRetries', 11, 'maxRetries must be between 0 and 10.'],
+            ['partRetries', -1, 'partRetries must be between 0 and 10.'],
+            ['partRetries', 11, 'partRetries must be between 0 and 10.'],
+        ];
+        foreach ($invalid as [$setting, $value, $message]) {
+            try {
+                Config::load(['apiKey' => 'dlk_dev_k', 'envFile' => $this->missingEnvFile(), $setting => $value]);
+                self::fail("Expected {$setting}={$value} to be rejected.");
+            } catch (DilnakaConfigException $exception) {
+                self::assertSame($message, $exception->getMessage());
+            }
+        }
     }
 
-    public function testRejectsNonPositiveTimeout(): void
+    public function testBoundsApplyToEnvironmentValues(): void
     {
-        $this->clearDilnakaEnv();
+        $_ENV['DILNAKA_PART_RETRIES'] = '11';
 
         $this->expectException(DilnakaConfigException::class);
-        $this->expectExceptionMessage('timeout must be greater than 0.');
+        $this->expectExceptionMessage('partRetries must be between 0 and 10.');
 
-        Config::load(['apiKey' => 'dlk_dev_direct', 'timeout' => 0]);
+        Config::load(['apiKey' => 'dlk_dev_k', 'envFile' => $this->missingEnvFile()]);
+    }
+
+    public function testRejectsNonIntegerEnvironmentValues(): void
+    {
+        foreach (self::SETTINGS as [$env]) {
+            $this->clearDilnakaEnv();
+            $_ENV[$env] = 'abc';
+
+            try {
+                Config::load(['apiKey' => 'dlk_dev_k', 'envFile' => $this->missingEnvFile()]);
+                self::fail("Expected {$env} to be rejected.");
+            } catch (DilnakaConfigException $exception) {
+                self::assertSame("{$env} must be an integer.", $exception->getMessage());
+            }
+        }
     }
 
     private function clearDilnakaEnv(): void
     {
-        foreach (['DILNAKA_API_KEY', 'DILNAKA_TIMEOUT'] as $key) {
+        $keys = array_merge(['DILNAKA_API_KEY'], array_column(self::SETTINGS, 0));
+        foreach ($keys as $key) {
             unset($_ENV[$key], $_SERVER[$key]);
             putenv($key);
         }
     }
 
-    private function temporaryDirectory(): string
+    /**
+     * @param array<string, string|int> $values
+     */
+    private function envFile(array $values): string
     {
-        $directory = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'dilnaka-php-' . bin2hex(random_bytes(8));
-        mkdir($directory);
+        $path = $this->directory . DIRECTORY_SEPARATOR . '.env.test';
+        $lines = [];
+        foreach ($values as $key => $value) {
+            $lines[] = "{$key}={$value}";
+        }
+        file_put_contents($path, implode(PHP_EOL, $lines));
 
-        return $directory;
+        return $path;
     }
 
-    private function removeDirectory(string $directory): void
+    private function missingEnvFile(): string
     {
-        foreach (scandir($directory) ?: [] as $entry) {
-            if ($entry === '.' || $entry === '..') {
-                continue;
-            }
-
-            unlink($directory . DIRECTORY_SEPARATOR . $entry);
-        }
-
-        rmdir($directory);
-    }
-
-    public function testResolvesUploadConcurrencyAndMaxRetries(): void
-    {
-        $defaults = Config::load(['apiKey' => 'dlk_dev_test_key']);
-        self::assertSame(4, $defaults->uploadConcurrency);
-        self::assertSame(3, $defaults->maxRetries);
-
-        $explicit = Config::load(['apiKey' => 'dlk_dev_test_key', 'uploadConcurrency' => 8, 'maxRetries' => 0]);
-        self::assertSame(8, $explicit->uploadConcurrency);
-        self::assertSame(0, $explicit->maxRetries);
-
-        $_ENV['DILNAKA_UPLOAD_CONCURRENCY'] = '2';
-        $_ENV['DILNAKA_MAX_RETRIES'] = '5';
-        try {
-            $fromEnv = Config::load(['apiKey' => 'dlk_dev_test_key']);
-            self::assertSame(2, $fromEnv->uploadConcurrency);
-            self::assertSame(5, $fromEnv->maxRetries);
-        } finally {
-            unset($_ENV['DILNAKA_UPLOAD_CONCURRENCY'], $_ENV['DILNAKA_MAX_RETRIES']);
-        }
-    }
-
-    public function testRejectsInvalidUploadConcurrencyAndMaxRetries(): void
-    {
-        foreach ([['uploadConcurrency' => 0], ['uploadConcurrency' => 17], ['maxRetries' => -1], ['maxRetries' => 11]] as $options) {
-            try {
-                Config::load(['apiKey' => 'dlk_dev_test_key'] + $options);
-                self::fail('Expected DilnakaConfigException.');
-            } catch (DilnakaConfigException $exception) {
-                self::assertStringContainsString('must be between', $exception->getMessage());
-            }
-        }
+        return $this->directory . DIRECTORY_SEPARATOR . 'missing.env';
     }
 }

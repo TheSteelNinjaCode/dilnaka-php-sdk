@@ -9,8 +9,8 @@ final class FileAccessUrl
     public function __construct(
         public readonly string $fileId,
         public readonly string $url,
-        public readonly ?int $expiresIn = null,
-        public readonly bool $isTemporary = false,
+        public readonly ?int $expiresIn,
+        public readonly bool $isTemporary,
     ) {
     }
 }

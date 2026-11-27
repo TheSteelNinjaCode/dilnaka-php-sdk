@@ -7,7 +7,7 @@ namespace Dilnaka\Value;
 final class UploadedFile
 {
     /**
-     * @param array<string, mixed>|null $metadata
+     * @param array<string, mixed> $metadata
      */
     public function __construct(
         public readonly string $id,
@@ -16,9 +16,9 @@ final class UploadedFile
         public readonly string $originalName,
         public readonly string $contentType,
         public readonly int $size,
-        public readonly ?string $publicUrl = null,
-        public readonly ?string $etag = null,
-        public readonly ?array $metadata = null,
+        public readonly ?string $publicUrl,
+        public readonly ?string $etag,
+        public readonly array $metadata,
     ) {
     }
 }
