@@ -24,6 +24,7 @@ use GuzzleHttp\Middleware;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\Promise;
 use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Promise\Utils as PromiseUtils;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
@@ -382,13 +383,19 @@ final class DilnakaTest extends TestCase
             self::assertSame(503, $cause->getStatusCode());
         }
 
-        // One attempt plus partRetries (5) retries, backing off 1, 2, 4, 8, 16 s.
+        // One attempt plus partRetries (5) retries, backing off 1, 2, 4, 8, 16 s
+        // through Guzzle's non-blocking delay, never a sleep.
         self::assertCount(6, $this->putBodies($calls)[2]);
-        self::assertSame([1.0, 2.0, 4.0, 8.0, 16.0], $client->pauses);
+        self::assertSame([0, 1000, 2000, 4000, 8000, 16000], $this->putDelays($calls)[2]);
+        self::assertSame([], $client->pauses);
         $urls = array_column($calls, 'url');
         self::assertNotContains(self::API . '/v1/uploads/multipart/abort', $urls);
         self::assertNotContains(self::API . '/v1/uploads/multipart/complete', $urls);
-        self::assertNotContains('https://s3.example.com/part-5', $urls);
+        // The other slot kept working while part 2 retried, so every other
+        // part is in storage for resumeUpload().
+        $sent = array_keys($this->putBodies($calls));
+        sort($sent);
+        self::assertSame([1, 2, 3, 4, 5], $sent);
     }
 
     public function testPartRetriesFollowPartRetriesSetting(): void
@@ -407,6 +414,7 @@ final class DilnakaTest extends TestCase
         }
 
         self::assertCount(1, $this->putBodies($calls)[1]);
+        self::assertSame([0], $this->putDelays($calls)[1]);
         self::assertSame([], $client->pauses);
     }
 
@@ -433,7 +441,8 @@ final class DilnakaTest extends TestCase
 
         self::assertSame('file_big', $uploaded->id);
         // Retry-After 3 s, then 2 s and 4 s of backoff, then Retry-After capped at 30 s.
-        self::assertSame([3.0, 2.0, 4.0, 30.0], $client->pauses);
+        self::assertSame([0, 3000, 2000, 4000, 30000], $this->putDelays($calls)[1]);
+        self::assertSame([], $client->pauses);
         self::assertCount(5, $this->putBodies($calls)[1]);
         self::assertSame('"etag-1"', $this->decode($calls[count($calls) - 1]['body'])['parts'][0]['etag']);
     }
@@ -455,6 +464,8 @@ final class DilnakaTest extends TestCase
 
         self::assertSame([[1, 2, 3, 4], [2], [5]], $this->presignedWindows($calls));
         self::assertSame(['4567', '4567'], $this->putBodies($calls)[2]);
+        // A 403 retries at once.
+        self::assertSame([0, 0], $this->putDelays($calls)[2]);
         self::assertSame([], $client->pauses);
 
         $complete = $this->decode($calls[count($calls) - 1]['body']);
@@ -510,6 +521,192 @@ final class DilnakaTest extends TestCase
         }
 
         self::assertNotContains(self::API . '/v1/uploads/multipart/abort', array_column($calls, 'url'));
+    }
+
+    public function testPartsInFlightKeepRunningAcrossAPresignBoundary(): void
+    {
+        $calls = [];
+        $transfers = new VirtualTransfers($calls);
+        // Part 1 is slow; every other part takes one second.
+        $onPut = static fn (int $partNumber, RequestInterface $request, array $options): PromiseInterface => $transfers->start(
+            $request,
+            $options,
+            $partNumber === 1 ? 100.0 : 1.0,
+            new Response(200, ['ETag' => "\"etag-{$partNumber}\""]),
+        );
+        $client = $this->makeRoutedClient($this->storage(4, 7, $onPut, $calls), ['uploadConcurrency' => 2]);
+
+        $uploaded = $client->upload($this->file('big.bin', '0123456789abcdefghijklmnop'), ['multipartThreshold' => 10]);
+
+        self::assertSame('file_big', $uploaded->id);
+        self::assertSame(2, $transfers->peak);
+        self::assertSame([[1, 2, 3, 4], [5, 6, 7]], $this->presignedWindows($calls));
+
+        // Part 1 was still in flight when the second window was presigned and
+        // its parts were sent: the free slot never waited for the window to drain.
+        $order = array_map(static fn (array $call): string => $call['method'] . ' ' . $call['url'], $calls);
+        $partOneLanded = array_search('LANDED https://s3.example.com/part-1', $order, true);
+        self::assertIsInt($partOneLanded);
+        $before = array_slice($order, 0, $partOneLanded);
+        self::assertCount(2, array_keys($before, 'POST ' . self::API . '/v1/uploads/multipart/parts', true));
+        foreach ([2, 3, 4, 5, 6, 7] as $partNumber) {
+            self::assertContains("LANDED https://s3.example.com/part-{$partNumber}", $before);
+        }
+
+        self::assertSame(
+            [1, 2, 3, 4, 5, 6, 7],
+            array_column($this->decode($calls[count($calls) - 1]['body'])['parts'], 'partNumber'),
+        );
+    }
+
+    public function testAFailedPartIsRetriedInThePoolWhileOtherPartsCarryOn(): void
+    {
+        $calls = [];
+        $transfers = new VirtualTransfers($calls);
+        $attempts = 0;
+        // Part 1 answers 503 twice, then lands; every PUT takes 0.1 s.
+        $onPut = static function (int $partNumber, RequestInterface $request, array $options) use ($transfers, &$attempts): PromiseInterface {
+            $response = $partNumber === 1 && $attempts++ < 2
+                ? new Response(503, [], 'SlowDown')
+                : new Response(200, ['ETag' => "\"etag-{$partNumber}\""]);
+
+            return $transfers->start($request, $options, 0.1, $response);
+        };
+        $client = $this->makeRoutedClient($this->storage(4, 5, $onPut, $calls), ['uploadConcurrency' => 2]);
+        $progress = [];
+
+        $uploaded = $client->upload($this->file('big.bin', self::CONTENTS), [
+            'multipartThreshold' => 10,
+            'onProgress' => function (UploadProgress $event) use (&$progress): void {
+                $progress[] = [$event->partNumber, $event->uploadedBytes];
+            },
+        ]);
+
+        self::assertSame('file_big', $uploaded->id);
+        // Backoff is Guzzle's delay on the retried request, not a sleep that
+        // would hold up the whole pool.
+        self::assertSame([0, 1000, 2000], $this->putDelays($calls)[1]);
+        self::assertSame(['0123', '0123', '0123'], $this->putBodies($calls)[1]);
+        self::assertSame([], $client->pauses);
+        self::assertSame(2, $transfers->peak);
+
+        // While part 1 waited out its backoff, the other slot sent the rest.
+        self::assertSame([[2, 4], [3, 8], [4, 12], [5, 16], [1, 20]], $progress);
+        self::assertSame([[1, 2, 3, 4], [5]], $this->presignedWindows($calls));
+        self::assertSame(
+            [1, 2, 3, 4, 5],
+            array_column($this->decode($calls[count($calls) - 1]['body'])['parts'], 'partNumber'),
+        );
+    }
+
+    public function testPartBackoffIsJitteredButNeverBelowRetryAfter(): void
+    {
+        $attempts = 0;
+        $onPut = static function () use (&$attempts): Response {
+            return match ($attempts++) {
+                0, 1, 2 => new Response(503),
+                3 => new Response(429, ['Retry-After' => '5']),
+                default => new Response(200, ['ETag' => '"e"']),
+            };
+        };
+
+        $calls = [];
+        $client = $this->makeRoutedClient($this->storage(20, 1, $onPut, $calls), ['uploadConcurrency' => 1]);
+        $client->jitter = 0.5;
+        $client->upload($this->file('big.bin', self::CONTENTS), ['multipartThreshold' => 10]);
+        // 1, 2 and 4 s halved; Retry-After 5 s as sent.
+        self::assertSame([0, 500, 1000, 2000, 5000], $this->putDelays($calls)[1]);
+
+        // The real random source stays within [0.5, 1.0] of the backoff.
+        for ($run = 0; $run < 50; $run++) {
+            $calls = [];
+            $attempts = 0;
+            $client = $this->makeRoutedClient($this->storage(20, 1, $onPut, $calls), ['uploadConcurrency' => 1]);
+            $client->jitter = null;
+            $client->upload($this->file('big.bin', self::CONTENTS), ['multipartThreshold' => 10]);
+
+            $delays = $this->putDelays($calls)[1];
+            self::assertCount(5, $delays);
+            foreach ([1 => 1000, 2 => 2000, 3 => 4000] as $retry => $backoff) {
+                self::assertGreaterThanOrEqual($backoff / 2, $delays[$retry]);
+                self::assertLessThanOrEqual($backoff, $delays[$retry]);
+            }
+            self::assertSame(5000, $delays[4]);
+        }
+    }
+
+    public function testPartsAreStreamedFromTheFileWithContentLength(): void
+    {
+        $calls = [];
+        $seen = [];
+        $onPut = static function (int $partNumber, RequestInterface $request) use (&$seen): Response {
+            $seen[$partNumber] = [
+                $request->getBody()->getMetadata('wrapper_type'),
+                $request->getHeaderLine('Content-Length'),
+                $request->getBody()->getSize(),
+            ];
+
+            return new Response(200, ['ETag' => "\"etag-{$partNumber}\""]);
+        };
+        $client = $this->makeRoutedClient($this->storage(8, 3, $onPut, $calls), ['uploadConcurrency' => 2]);
+
+        $client->upload($this->file('big.bin', self::CONTENTS), ['multipartThreshold' => 10]);
+
+        ksort($seen);
+        // Each body is a window onto the file itself, not a copy of the part.
+        self::assertSame([1 => ['plainfile', '8', 8], 2 => ['plainfile', '8', 8], 3 => ['plainfile', '4', 4]], $seen);
+        $bodies = $this->putBodies($calls);
+        ksort($bodies);
+        self::assertSame([1 => ['01234567'], 2 => ['89abcdef'], 3 => ['ghij']], $bodies);
+    }
+
+    public function testAFileThatShrinksMidTransferRaisesUploadFailed(): void
+    {
+        $calls = [];
+        $path = $this->file('big.bin', self::CONTENTS);
+        $onPut = static function (int $partNumber) use ($path): Response {
+            if ($partNumber === 1) {
+                file_put_contents($path, '0123456789');
+            }
+
+            return new Response(200, ['ETag' => "\"etag-{$partNumber}\""]);
+        };
+        $client = $this->makeRoutedClient($this->storage(4, 5, $onPut, $calls), ['uploadConcurrency' => 1]);
+
+        try {
+            $client->upload($path, ['multipartThreshold' => 10]);
+            self::fail('Expected UploadFailedException.');
+        } catch (UploadFailedException $exception) {
+            self::assertSame('file_big', $exception->getFileId());
+            self::assertStringContainsString('the file changed', $exception->getReason());
+        }
+
+        // Parts 1 and 2 still fit the shorter file; part 3 does not.
+        self::assertSame([1, 2], array_keys($this->putBodies($calls)));
+        $urls = array_column($calls, 'url');
+        self::assertNotContains(self::API . '/v1/uploads/multipart/abort', $urls);
+        self::assertNotContains(self::API . '/v1/uploads/multipart/complete', $urls);
+    }
+
+    public function testUploadTimeoutIsAStallTimeoutOnTheBuiltInCurlClient(): void
+    {
+        $options = new \ReflectionMethod(Dilnaka::class, 'transferOptions');
+        $envFile = $this->directory . DIRECTORY_SEPARATOR . 'missing.env';
+
+        // The client the SDK builds itself runs on curl: no total timeout, the
+        // PUT fails only after `uploadTimeout` seconds without progress.
+        $builtIn = new Dilnaka(['apiKey' => 'dlk_dev_test_key', 'envFile' => $envFile]);
+        self::assertSame([
+            'http_errors' => false,
+            'timeout' => 0,
+            'connect_timeout' => 30,
+            'curl' => [CURLOPT_LOW_SPEED_LIMIT => 1024, CURLOPT_LOW_SPEED_TIME => 300],
+        ], $options->invoke($builtIn, 300));
+        self::assertSame(10, $options->invoke($builtIn, 10)['connect_timeout']);
+
+        // An injected client may not be curl, so it keeps Guzzle's own timeout.
+        $injected = new Dilnaka(['apiKey' => 'dlk_dev_test_key', 'envFile' => $envFile, 'httpClient' => new Client()]);
+        self::assertSame(['http_errors' => false, 'timeout' => 300], $options->invoke($injected, 300));
     }
 
     // ---------------------------------------------------------------- resume
@@ -693,7 +890,9 @@ final class DilnakaTest extends TestCase
         try {
             $client->upload($this->file('big.bin', self::CONTENTS), [
                 'multipartThreshold' => 10,
-                'shouldCancel' => fn (): bool => count($client->pauses) >= 2,
+                'shouldCancel' => function () use (&$calls): bool {
+                    return count($this->putBodies($calls)[1] ?? []) >= 2;
+                },
             ]);
             self::fail('Expected UploadCancelledException.');
         } catch (UploadCancelledException $exception) {
@@ -1105,6 +1304,37 @@ final class DilnakaTest extends TestCase
         self::assertSame([60.0], $client->pauses);
     }
 
+    public function testJsonBackoffIsJitteredButNeverBelowRetryAfter(): void
+    {
+        $responses = static fn (): array => [
+            new Response(429, ['Retry-After' => '7']),
+            new Response(502),
+            new Response(503),
+            new Response(200, [], '{"files":[]}'),
+        ];
+
+        $history = [];
+        $client = $this->makeClient($responses(), $history);
+        $client->jitter = 0.5;
+        $client->listFiles();
+        // Retry-After as sent; the 1 s and 2 s backoffs halved.
+        self::assertSame([7.0, 0.5, 1.0], $client->pauses);
+
+        // The real random source stays within [0.5, 1.0] of the backoff.
+        for ($run = 0; $run < 50; $run++) {
+            $history = [];
+            $client = $this->makeClient($responses(), $history);
+            $client->jitter = null;
+            $client->listFiles();
+
+            self::assertSame(7.0, $client->pauses[0]);
+            self::assertGreaterThanOrEqual(0.5, $client->pauses[1]);
+            self::assertLessThanOrEqual(1.0, $client->pauses[1]);
+            self::assertGreaterThanOrEqual(1.0, $client->pauses[2]);
+            self::assertLessThanOrEqual(2.0, $client->pauses[2]);
+        }
+    }
+
     public function testNeverRetriesOther4xxOr500(): void
     {
         foreach ([400, 401, 403, 404, 409, 422, 500] as $status) {
@@ -1149,13 +1379,13 @@ final class DilnakaTest extends TestCase
      * A client whose HTTP layer answers by URL instead of by call order, for
      * flows whose requests overlap.
      *
-     * @param callable(RequestInterface): (Response|PromiseInterface) $handler
+     * @param callable(RequestInterface, array<string, mixed>): (Response|PromiseInterface) $handler
      * @param array<string, mixed> $options
      */
     private function makeRoutedClient(callable $handler, array $options = []): RecordingDilnaka
     {
         $stack = HandlerStack::create(
-            static fn (RequestInterface $request): PromiseInterface => Create::promiseFor($handler($request))
+            static fn (RequestInterface $request, array $options): PromiseInterface => Create::promiseFor($handler($request, $options))
         );
 
         return new RecordingDilnaka([
@@ -1168,20 +1398,26 @@ final class DilnakaTest extends TestCase
 
     /**
      * A fake Dilnaka Storage for multipart flows. Part PUTs go to `$onPut`.
+     * Each call records the Guzzle `delay` (milliseconds) it was sent with.
      *
-     * @param callable(int, RequestInterface): (Response|PromiseInterface) $onPut
-     * @param list<array{method: string, url: string, body: string}> $calls
+     * @param callable(int, RequestInterface, array<string, mixed>): (Response|PromiseInterface) $onPut
+     * @param list<array{method: string, url: string, body: string, delay?: int}> $calls
      * @param array<string, mixed>|null $status the multipart/status answer
      */
     private function storage(int $partSize, int $partCount, callable $onPut, array &$calls, ?array $status = null): callable
     {
-        return function (RequestInterface $request) use ($partSize, $partCount, $onPut, &$calls, $status) {
+        return function (RequestInterface $request, array $options = []) use ($partSize, $partCount, $onPut, &$calls, $status) {
             $url = (string) $request->getUri();
             $body = (string) $request->getBody();
-            $calls[] = ['method' => $request->getMethod(), 'url' => $url, 'body' => $body];
+            $calls[] = [
+                'method' => $request->getMethod(),
+                'url' => $url,
+                'body' => $body,
+                'delay' => $options['delay'] ?? 0,
+            ];
 
             if ($request->getMethod() === 'PUT') {
-                return $onPut((int) substr($url, strrpos($url, '-') + 1), $request);
+                return $onPut((int) substr($url, strrpos($url, '-') + 1), $request, $options);
             }
 
             if (str_ends_with($url, '/v1/uploads/multipart/create')) {
@@ -1259,6 +1495,22 @@ final class DilnakaTest extends TestCase
         }
 
         return $bodies;
+    }
+
+    /**
+     * @param list<array{method: string, url: string, body: string, delay?: int}> $calls
+     * @return array<int, list<int>> part number to the Guzzle delay (ms) of each attempt
+     */
+    private function putDelays(array $calls): array
+    {
+        $delays = [];
+        foreach ($calls as $call) {
+            if ($call['method'] === 'PUT') {
+                $delays[(int) substr($call['url'], strrpos($call['url'], '-') + 1)][] = $call['delay'] ?? 0;
+            }
+        }
+
+        return $delays;
     }
 
     /**
@@ -1343,16 +1595,96 @@ final class DilnakaTest extends TestCase
 }
 
 /**
- * A client that records every wait instead of sleeping: the test hook for
- * retry delays.
+ * A client that records every wait instead of sleeping, and whose backoff
+ * jitter is fixed: the test hooks for retry delays.
  */
 class RecordingDilnaka extends Dilnaka
 {
     /** @var list<float> */
     public array $pauses = [];
 
+    /** The jitter factor; null for the client's own random one. */
+    public ?float $jitter = 1.0;
+
     protected function pause(float $seconds): void
     {
         $this->pauses[] = $seconds;
+    }
+
+    protected function jitter(): float
+    {
+        return $this->jitter ?? parent::jitter();
+    }
+}
+
+/**
+ * Part PUTs on a virtual clock, standing in for curl's event loop: a PUT
+ * starts after its Guzzle `delay`, takes the seconds it is given, and waiting
+ * on any of them runs them all in the order they finish. Each landing is
+ * recorded in `$calls` as a `LANDED` entry.
+ */
+final class VirtualTransfers
+{
+    public int $peak = 0;
+
+    private float $now = 0.0;
+
+    /** @var array<int, array{from: float, until: float, land: callable(): void}> */
+    private array $running = [];
+
+    private int $next = 0;
+
+    /**
+     * @param list<array{method: string, url: string, body: string, delay?: int}> $calls
+     */
+    public function __construct(private array &$calls)
+    {
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    public function start(RequestInterface $request, array $options, float $seconds, Response $response): PromiseInterface
+    {
+        $promise = new Promise(function (): void {
+            $this->run();
+        });
+        $from = $this->now + ($options['delay'] ?? 0) / 1000;
+        $url = (string) $request->getUri();
+
+        $this->running[$this->next++] = [
+            'from' => $from,
+            'until' => $from + $seconds,
+            'land' => function () use ($promise, $response, $url): void {
+                $this->calls[] = ['method' => 'LANDED', 'url' => $url, 'body' => ''];
+                $promise->resolve($response);
+            },
+        ];
+
+        return $promise;
+    }
+
+    private function run(): void
+    {
+        while ($this->running !== []) {
+            $first = null;
+            foreach ($this->running as $id => $transfer) {
+                if ($first === null || $transfer['until'] < $this->running[$first]['until']) {
+                    $first = $id;
+                }
+            }
+
+            $transfer = $this->running[$first];
+            $this->now = $transfer['until'];
+            // PUTs on the wire at the moment this one lands, itself included.
+            $this->peak = max($this->peak, count(array_filter(
+                $this->running,
+                fn (array $other): bool => $other['from'] < $this->now,
+            )));
+            unset($this->running[$first]);
+
+            ($transfer['land'])();
+            PromiseUtils::queue()->run();
+        }
     }
 }

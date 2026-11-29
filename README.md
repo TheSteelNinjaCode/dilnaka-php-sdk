@@ -34,9 +34,9 @@ environment, `.env` (in the working directory, or the file named by the
 |---|---|---|---|---|
 | `apiKey` | `DILNAKA_API_KEY` | none | starts `dlk_dev_` or `dlk_live_` | API key |
 | `timeout` | `DILNAKA_TIMEOUT` | `60` | > 0 | seconds for each JSON API call |
-| `uploadTimeout` | `DILNAKA_UPLOAD_TIMEOUT` | `300` | > 0 | seconds for the single `PUT` or each part `PUT` |
+| `uploadTimeout` | `DILNAKA_UPLOAD_TIMEOUT` | `300` | > 0 | stall timeout: seconds the single `PUT` or a part `PUT` may go without progress (see below) |
 | `multipartThreshold` | `DILNAKA_MULTIPART_THRESHOLD` | `16777216` (16 MiB) | > 0 | files at or above this many bytes use multipart |
-| `uploadConcurrency` | `DILNAKA_UPLOAD_CONCURRENCY` | `4` | 1 to 16 | parts in flight at once; each holds one part in memory |
+| `uploadConcurrency` | `DILNAKA_UPLOAD_CONCURRENCY` | `4` | 1 to 16 | parts in flight at once; each is streamed from disk |
 | `maxRetries` | `DILNAKA_MAX_RETRIES` | `3` | 0 to 10 | retries of a JSON call answered `429`, `502`, `503` or `504` |
 | `partRetries` | `DILNAKA_PART_RETRIES` | `5` | 0 to 10 | retries of a part `PUT` (see below) |
 
@@ -54,7 +54,20 @@ JSON calls retry `429` (honouring `Retry-After`) and `502`/`503`/`504`; nothing
 else. A part `PUT` is retried up to `partRetries` times after a network error,
 `408`, `429` or `5xx`, waiting 1, 2, 4, 8, 16 ... seconds (at most 30,
 `Retry-After` honoured). A `403` (an expired URL) presigns that part again and
-retries. Any other `4xx` fails the part at once.
+retries. Any other `4xx` fails the part at once. A part waiting to be retried
+does not hold up the others: the rest of the upload carries on meanwhile.
+
+Each backoff is multiplied by a random factor between 0.5 and 1.0, so clients
+that failed together do not retry together. A wait the server asks for with
+`Retry-After` is used as sent, never shortened.
+
+`uploadTimeout` is a stall (no-progress) timeout, not a limit on the whole
+transfer: an upload `PUT` fails once it has moved less than 1 KiB/s for about
+that many seconds, and a slow but moving transfer is never cut off. Connecting
+is given `uploadTimeout` seconds, 30 at most. This needs PHP's curl extension
+and the client the SDK builds itself; when you pass your own `httpClient`,
+`uploadTimeout` is applied as Guzzle's `timeout` (the whole `PUT`), and retry
+waits use Guzzle's `delay` request option.
 
 ## Upload a file
 
@@ -78,7 +91,7 @@ Upload options:
 | `contentType` | default guessed from the name, else `application/octet-stream` |
 | `metadata` | JSON object (array with string keys) |
 | `multipartThreshold` | per-call override |
-| `uploadTimeout` | per-call override of the transfer timeout |
+| `uploadTimeout` | per-call override of the stall timeout |
 | `onProgress` | `callable(UploadProgress): void`, after each part lands, or when the single `PUT` lands |
 | `onSessionStarted` | `callable(MultipartUpload): void`, multipart only, before any part is sent |
 | `shouldCancel` | `callable(): bool`, checked before each part and between retries |
@@ -208,7 +221,7 @@ Values (`Dilnaka\Value`, read-only):
 
 ## Errors
 
-Every exception extends `Dilnaka\Exception\DilnakaException`:
+Every exception the SDK defines extends `Dilnaka\Exception\DilnakaException`:
 
 | Exception | When |
 |---|---|
@@ -218,7 +231,14 @@ Every exception extends `Dilnaka\Exception\DilnakaException`:
 | `FileNotFoundException` | the local path is missing, not a file, or unreadable |
 | `UploadInterruptedException` | a multipart transfer stopped; `getFileId()` for `resumeUpload()`, `getPrevious()` is the cause |
 | `UploadCancelledException` | `shouldCancel` returned true; `getFileId()` (nullable) |
-| `UploadFailedException` | the upload cannot be resumed; `getFileId()`, `getReason()` |
+| `UploadFailedException` | the upload cannot be resumed, or the local file changed while `upload()` or `resumeUpload()` was sending it; `getFileId()`, `getReason()` |
+
+An invalid argument is the one exception to that rule: it throws PHP's own
+`\InvalidArgumentException`, which does not extend `DilnakaException`. That
+covers an empty `fileId`, a `limit` or `expiresIn` out of range, an empty or
+oversized part list, `metadata` that is not a JSON object, and, from `upload()`
+and `resumeUpload()`, an unknown option name or an option of the wrong type.
+(An unknown or invalid constructor option is a `DilnakaConfigException`.)
 
 ## Security model
 

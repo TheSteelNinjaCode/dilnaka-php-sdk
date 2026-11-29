@@ -25,15 +25,20 @@ use Dilnaka\Value\UploadStatus;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\EachPromise;
+use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Psr7\LimitStream;
 use GuzzleHttp\Psr7\MimeType;
 use GuzzleHttp\Psr7\Utils;
 use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\StreamInterface;
 
 /**
  * Dilnaka Storage client.
  *
- * Not final so tests can replace `pause()`, the one place the client waits.
+ * Not final so tests can replace `pause()`, the one place the client sleeps,
+ * and `jitter()`, the random factor applied to retry backoff.
  */
 class Dilnaka
 {
@@ -57,6 +62,12 @@ class Dilnaka
     /** Longest wait (seconds) between part PUT retries. */
     private const MAX_PART_RETRY_DELAY = 30.0;
 
+    /** Longest wait (seconds) to connect for an upload PUT under the stall timeout. */
+    private const UPLOAD_CONNECT_TIMEOUT = 30;
+
+    /** An upload PUT moving fewer bytes per second than this counts as stalled. */
+    private const STALL_SPEED_LIMIT = 1024;
+
     private const CLIENT_OPTIONS = [
         'apiKey', 'timeout', 'uploadTimeout', 'multipartThreshold', 'uploadConcurrency',
         'maxRetries', 'partRetries', 'envFile', 'httpClient',
@@ -70,6 +81,14 @@ class Dilnaka
     public readonly Config $config;
 
     private readonly ClientInterface $httpClient;
+
+    /**
+     * Whether upload PUTs get `uploadTimeout` as a curl stall timeout. True
+     * only for the client this class builds itself on curl; an injected
+     * `httpClient` gets `uploadTimeout` as Guzzle's `timeout`, the one form
+     * every handler understands.
+     */
+    private readonly bool $stallTimeout;
 
     /**
      * @param array{
@@ -92,6 +111,10 @@ class Dilnaka
         }
 
         $this->config = Config::load($options);
+        // The conditions under which Guzzle picks a curl handler by itself.
+        $this->stallTimeout = !isset($options['httpClient'])
+            && \defined('CURLOPT_LOW_SPEED_LIMIT')
+            && (\function_exists('curl_multi_exec') || \function_exists('curl_exec'));
         $this->httpClient = $options['httpClient'] ?? new Client([
             'http_errors' => false,
             'timeout' => $this->config->timeout,
@@ -124,6 +147,7 @@ class Dilnaka
      * @throws UploadCancelledException when `shouldCancel` returns true
      * @throws UploadFailedException when the local file changes during the upload
      * @throws DilnakaApiException|DilnakaHttpException for a failed API call or single PUT
+     * @throws \InvalidArgumentException for an unknown option name or an invalid option value
      */
     public function upload(string $path, array $options = []): UploadedFile
     {
@@ -182,6 +206,8 @@ class Dilnaka
      *   onProgress?: callable(UploadProgress): void,
      *   shouldCancel?: callable(): bool
      * } $options the upload() options; those that shape a new upload are ignored
+     *
+     * @throws \InvalidArgumentException for an unknown option name or an invalid option value
      */
     public function resumeUpload(string $path, string $fileId, array $options = []): UploadedFile
     {
@@ -311,11 +337,17 @@ class Dilnaka
             );
         }
 
-        $data = $this->post('/v1/uploads/multipart/parts', [
+        return self::presignedParts($this->post('/v1/uploads/multipart/parts', [
             'fileId' => $fileId,
             'partNumbers' => array_values($partNumbers),
-        ]);
+        ]));
+    }
 
+    /**
+     * @param array<string, mixed> $data
+     */
+    private static function presignedParts(array $data): PresignedParts
+    {
         $parts = [];
         foreach (self::requireList($data, 'parts') as $entry) {
             if (!is_array($entry)) {
@@ -494,6 +526,17 @@ class Dilnaka
     }
 
     /**
+     * The factor, between 0.5 and 1.0, a computed retry backoff is multiplied
+     * by, so clients that failed together do not retry together. A wait the
+     * server asked for with Retry-After is never shortened by it. Tests
+     * replace it to get exact delays.
+     */
+    protected function jitter(): float
+    {
+        return 0.5 + 0.5 * (mt_rand() / mt_getrandmax());
+    }
+
+    /**
      * @param array<string, mixed>|null $metadata
      * @param array{uploadTimeout: int, onProgress: ?callable, shouldCancel: ?callable} $run
      */
@@ -521,12 +564,11 @@ class Dilnaka
         }
 
         try {
-            $response = $this->httpClient->request(strtoupper($presigned->method), $presigned->uploadUrl, [
-                'headers' => $headers,
-                'body' => $body,
-                'http_errors' => false,
-                'timeout' => $run['uploadTimeout'],
-            ]);
+            $response = $this->httpClient->request(
+                strtoupper($presigned->method),
+                $presigned->uploadUrl,
+                ['headers' => $headers, 'body' => $body] + $this->transferOptions($run['uploadTimeout']),
+            );
         } catch (GuzzleException $exception) {
             throw new DilnakaHttpException("Upload PUT failed: {$exception->getMessage()}", 0, $exception);
         } finally {
@@ -553,11 +595,18 @@ class Dilnaka
      * Send `$partNumbers` of a multipart upload, then complete it with those
      * parts' ETags plus `$etags` already in storage.
      *
-     * URLs are presigned in windows of twice the concurrency, shortly before
-     * use. A part is read from disk only when a transfer slot is free, so at
-     * most `uploadConcurrency` part buffers are held. When a part fails, no new
-     * part starts; once the parts in flight land, the failed ones are retried
-     * one at a time, and the window then carries on.
+     * One pool runs every part, `uploadConcurrency` at a time. Reaching a part
+     * without a URL presigns the next window (twice the concurrency) without
+     * blocking, so the parts in flight keep moving. Each part streams from its
+     * own handle on the file, so no part is held in memory.
+     *
+     * A part that fails is retried inside its pool slot while the other slots
+     * carry on: after a network error, 408, 429 or 5xx it waits 1, 2, 4 ... s
+     * (jittered; Retry-After honoured; 30 s cap) through Guzzle's non-blocking
+     * `delay`, after a 403 it presigns a fresh URL and goes again at once. Any
+     * other 4xx, a 2xx without an ETag, or `partRetries` used up fails the
+     * part; no new part then starts, and once the parts in flight settle the
+     * upload is interrupted.
      *
      * @param list<int> $partNumbers
      * @param array<int, string> $etags
@@ -580,126 +629,220 @@ class Dilnaka
             );
         }
 
-        $handle = @fopen($path, 'rb');
-        if ($handle === false) {
+        // An unreadable file is a plain error before anything is sent.
+        try {
+            fclose(Utils::tryFopen($path, 'rb'));
+        } catch (\RuntimeException) {
             throw new FileNotFoundException("Unable to open file: {$path}");
         }
 
         $concurrency = $this->config->uploadConcurrency;
         $window = min($concurrency * 2, self::MAX_PARTS_PER_PRESIGN);
         $partLength = static fn (int $partNumber): int => min($partSize, $size - ($partNumber - 1) * $partSize);
-        $landed = function (int $partNumber, string $etag) use (&$etags, &$uploadedBytes, $fileId, $size, $partLength, $run): void {
-            $etags[$partNumber] = $etag;
-            $uploadedBytes += $partLength($partNumber);
-            if ($run['onProgress'] !== null) {
-                ($run['onProgress'])(new UploadProgress($fileId, $uploadedBytes, $size, $partNumber));
+
+        /** @var array<int, DilnakaException> $failures parts that failed for good */
+        $failures = [];
+        $cancelled = false;
+        /** @var \Throwable|null $abort an error that is not a part's PUT failing */
+        $abort = null;
+        // Once the outcome is decided, nothing new is sent.
+        $halted = static function () use (&$failures, &$cancelled, &$abort): bool {
+            return $failures !== [] || $cancelled || $abort !== null;
+        };
+
+        /**
+         * One attempt at a part, resolving to its ETag, or to null when the
+         * part did not land and the reason is in $failures/$cancelled/$abort.
+         *
+         * @param PromiseInterface $urls resolves to a part number => URL map holding this part
+         */
+        $send = function (int $partNumber, PromiseInterface $urls, int $retry, float $delay) use (
+            &$send,
+            &$failures,
+            &$cancelled,
+            $halted,
+            $path,
+            $fileId,
+            $partSize,
+            $partLength,
+            $run,
+        ): PromiseInterface {
+            return $urls->then(function (array $urls) use (
+                &$send,
+                &$failures,
+                &$cancelled,
+                $halted,
+                $path,
+                $fileId,
+                $partSize,
+                $partLength,
+                $run,
+                $partNumber,
+                $retry,
+                $delay,
+            ): ?PromiseInterface {
+                if ($halted()) {
+                    return null;
+                }
+
+                $length = $partLength($partNumber);
+                $body = $this->partBody($path, $fileId, $partNumber, ($partNumber - 1) * $partSize, $length);
+                $options = ['body' => $body, 'headers' => ['Content-Length' => (string) $length]]
+                    + $this->transferOptions($run['uploadTimeout']);
+                if ($delay > 0) {
+                    // Guzzle holds the request back without blocking the others.
+                    $options['delay'] = (int) round($delay * 1000);
+                }
+
+                try {
+                    $put = $this->httpClient->requestAsync('PUT', $urls[$partNumber], $options);
+                } catch (\Throwable $exception) {
+                    $body->close();
+
+                    throw $exception;
+                }
+
+                return $put->then(
+                    static fn (ResponseInterface $response): string|array => self::partOutcome($response, $partNumber),
+                    static fn (mixed $reason): array => self::transportFailure($reason, $partNumber),
+                )->then(function (string|array $outcome) use (
+                    &$send,
+                    &$failures,
+                    &$cancelled,
+                    $halted,
+                    $fileId,
+                    $run,
+                    $partNumber,
+                    $retry,
+                    $urls,
+                    $body,
+                ): string|PromiseInterface|null {
+                    $body->close();
+
+                    if (is_string($outcome)) {
+                        return $outcome;
+                    }
+
+                    if ($outcome['kind'] === 'fatal' || $retry >= $this->config->partRetries) {
+                        $failures[$partNumber] = $outcome['error'];
+
+                        return null;
+                    }
+
+                    if ($halted()) {
+                        return null;
+                    }
+
+                    if ($this->isCancelled($run)) {
+                        $cancelled = true;
+
+                        return null;
+                    }
+
+                    if ($outcome['kind'] === 'represign') {
+                        return $send($partNumber, $this->presignForTransfer($fileId, [$partNumber]), $retry + 1, 0.0);
+                    }
+
+                    return $send(
+                        $partNumber,
+                        Create::promiseFor($urls),
+                        $retry + 1,
+                        $this->partRetryDelay($retry + 1, $outcome['retryAfter']),
+                    );
+                });
+            });
+        };
+
+        $requests = function () use ($partNumbers, $window, $fileId, $run, $send, $halted, &$cancelled, &$abort): \Generator {
+            /** @var array<int, PromiseInterface> $urls part number => its window's presign call */
+            $urls = [];
+
+            foreach ($partNumbers as $index => $partNumber) {
+                try {
+                    if ($halted()) {
+                        return;
+                    }
+
+                    if ($this->isCancelled($run)) {
+                        $cancelled = true;
+
+                        return;
+                    }
+
+                    if (!isset($urls[$partNumber])) {
+                        $next = array_slice($partNumbers, $index, $window);
+                        $urls += array_fill_keys($next, $this->presignForTransfer($fileId, $next));
+                    }
+
+                    $part = $send($partNumber, $urls[$partNumber], 0, 0.0);
+                    unset($urls[$partNumber]);
+                } catch (\Throwable $exception) {
+                    $abort = $exception;
+
+                    return;
+                }
+
+                yield $partNumber => $part;
             }
         };
 
         try {
-            foreach (array_chunk($partNumbers, $window) as $windowParts) {
-                $this->throwIfCancelled($run, $fileId);
-                $urls = $this->presignForTransfer($fileId, $windowParts);
-                $pending = $windowParts;
-
-                while ($pending !== []) {
-                    /** @var array<int, array{kind: string, error: DilnakaException, retryAfter: string}> $failures */
-                    $failures = [];
-                    $stop = false;
-                    $cancelled = false;
-                    $abort = null;
-
-                    $requests = function () use ($pending, $urls, $handle, $fileId, $partSize, $partLength, $run, &$stop, &$cancelled, &$abort): \Generator {
-                        foreach ($pending as $partNumber) {
-                            if ($stop) {
-                                return;
-                            }
-
-                            try {
-                                if ($this->isCancelled($run)) {
-                                    $cancelled = true;
-
-                                    return;
-                                }
-
-                                $chunk = $this->readPart($handle, $fileId, $partNumber, $partSize, $partLength($partNumber));
-                            } catch (\Throwable $exception) {
-                                $abort = $exception;
-
-                                return;
-                            }
-
-                            yield $partNumber => $this->httpClient->requestAsync('PUT', $urls[$partNumber], [
-                                'body' => $chunk,
-                                'http_errors' => false,
-                                'timeout' => $run['uploadTimeout'],
-                            ]);
-                        }
-                    };
-
-                    (new EachPromise($requests(), [
-                        'concurrency' => $concurrency,
-                        // A throwing callback would leave EachPromise pending, so
-                        // errors (an onProgress exception included) are kept and
-                        // rethrown once the parts in flight have landed.
-                        'fulfilled' => function (ResponseInterface $response, int $partNumber) use ($landed, &$failures, &$stop, &$abort): void {
-                            $outcome = self::partOutcome($response, $partNumber);
-                            if (!is_string($outcome)) {
-                                $failures[$partNumber] = $outcome;
-                                $stop = true;
-
-                                return;
-                            }
-
-                            try {
-                                $landed($partNumber, $outcome);
-                            } catch (\Throwable $exception) {
-                                $abort ??= $exception;
-                                $stop = true;
-                            }
-                        },
-                        'rejected' => function (mixed $reason, int $partNumber) use (&$failures, &$stop): void {
-                            $failures[$partNumber] = self::transportFailure($reason, $partNumber);
-                            $stop = true;
-                        },
-                    ]))->promise()->wait();
-
-                    if ($abort !== null) {
-                        throw $abort;
+            (new EachPromise($requests(), [
+                'concurrency' => $concurrency,
+                // A throwing callback would leave EachPromise pending, so an
+                // error (an onProgress exception included) is kept and
+                // rethrown once the parts in flight have settled.
+                'fulfilled' => function (?string $etag, int $partNumber) use (
+                    &$etags,
+                    &$uploadedBytes,
+                    &$abort,
+                    $fileId,
+                    $size,
+                    $partLength,
+                    $run,
+                ): void {
+                    if ($etag === null) {
+                        return;
                     }
 
-                    if ($cancelled) {
-                        throw new UploadCancelledException($fileId);
+                    $etags[$partNumber] = $etag;
+                    $uploadedBytes += $partLength($partNumber);
+                    if ($run['onProgress'] === null) {
+                        return;
                     }
 
-                    ksort($failures);
-                    foreach ($failures as $failure) {
-                        if ($failure['kind'] === 'fatal') {
-                            throw new UploadInterruptedException($fileId, $failure['error']);
-                        }
+                    try {
+                        ($run['onProgress'])(new UploadProgress($fileId, $uploadedBytes, $size, $partNumber));
+                    } catch (\Throwable $exception) {
+                        $abort ??= $exception;
                     }
-
-                    foreach ($failures as $partNumber => $failure) {
-                        $landed($partNumber, $this->retryPart(
-                            $handle,
+                },
+                'rejected' => function (mixed $reason, int $partNumber) use (&$abort, $fileId): void {
+                    $abort ??= $reason instanceof \Throwable
+                        ? $reason
+                        : new UploadInterruptedException(
                             $fileId,
-                            $partNumber,
-                            $partSize,
-                            $partLength($partNumber),
-                            $urls[$partNumber],
-                            $failure,
-                            $run,
-                        ));
-                    }
-
-                    $pending = array_values(array_filter(
-                        $pending,
-                        static fn (int $partNumber): bool => !isset($etags[$partNumber]),
-                    ));
-                }
-            }
+                            new DilnakaHttpException("Part {$partNumber} upload failed: unknown error"),
+                        );
+                },
+            ]))->promise()->wait();
         } finally {
-            fclose($handle);
+            // The closure holds itself; let it go.
+            $send = null;
+        }
+
+        if ($abort !== null) {
+            throw $abort;
+        }
+
+        if ($cancelled) {
+            throw new UploadCancelledException($fileId);
+        }
+
+        if ($failures !== []) {
+            ksort($failures);
+
+            throw new UploadInterruptedException($fileId, reset($failures));
         }
 
         ksort($etags);
@@ -716,71 +859,18 @@ class Dilnaka
     }
 
     /**
-     * Retry one failed part up to `partRetries` times: after a network error,
-     * 408, 429 or 5xx it waits 1, 2, 4 ... s (Retry-After honoured, 30 s cap);
-     * after a 403 it presigns a fresh URL. Any other 4xx stops at once.
-     *
-     * @param resource $handle
-     * @param array{kind: string, error: DilnakaException, retryAfter: string} $failure
-     * @param array{uploadTimeout: int, onProgress: ?callable, shouldCancel: ?callable} $run
-     */
-    private function retryPart(
-        $handle,
-        string $fileId,
-        int $partNumber,
-        int $partSize,
-        int $length,
-        string $uploadUrl,
-        array $failure,
-        array $run,
-    ): string {
-        for ($retry = 1; $retry <= $this->config->partRetries; $retry++) {
-            $this->throwIfCancelled($run, $fileId);
-
-            if ($failure['kind'] === 'represign') {
-                $uploadUrl = $this->presignForTransfer($fileId, [$partNumber])[$partNumber];
-            } else {
-                $this->pause(self::partRetryDelay($retry, $failure['retryAfter']));
-                $this->throwIfCancelled($run, $fileId);
-            }
-
-            $chunk = $this->readPart($handle, $fileId, $partNumber, $partSize, $length);
-
-            try {
-                $outcome = self::partOutcome($this->httpClient->request('PUT', $uploadUrl, [
-                    'body' => $chunk,
-                    'http_errors' => false,
-                    'timeout' => $run['uploadTimeout'],
-                ]), $partNumber);
-            } catch (GuzzleException $exception) {
-                $outcome = self::transportFailure($exception, $partNumber);
-            }
-
-            if (is_string($outcome)) {
-                return $outcome;
-            }
-
-            if ($outcome['kind'] === 'fatal') {
-                throw new UploadInterruptedException($fileId, $outcome['error']);
-            }
-
-            $failure = $outcome;
-        }
-
-        throw new UploadInterruptedException($fileId, $failure['error']);
-    }
-
-    /**
-     * Presign URLs for parts about to be sent. A failure here leaves the
-     * upload resumable, so it surfaces as UploadInterruptedException.
+     * Presign URLs for parts about to be sent, without blocking: resolves to
+     * a part number => URL map. A failure here leaves the upload resumable,
+     * so it rejects with UploadInterruptedException.
      *
      * @param list<int> $partNumbers
-     * @return array<int, string>
      */
-    private function presignForTransfer(string $fileId, array $partNumbers): array
+    private function presignForTransfer(string $fileId, array $partNumbers): PromiseInterface
     {
-        try {
-            $urls = $this->presignMultipartParts($fileId, $partNumbers)->parts;
+        return $this->sendAsync('POST', $this->config->baseUrl . '/v1/uploads/multipart/parts', [
+            'json' => ['fileId' => $fileId, 'partNumbers' => array_values($partNumbers)],
+        ])->then(static function (array $data) use ($partNumbers): array {
+            $urls = self::presignedParts($data)->parts;
             foreach ($partNumbers as $partNumber) {
                 if (!isset($urls[$partNumber])) {
                     throw new DilnakaApiException("Dilnaka API returned no upload URL for part {$partNumber}.");
@@ -788,23 +878,66 @@ class Dilnaka
             }
 
             return $urls;
-        } catch (DilnakaApiException | DilnakaHttpException $exception) {
-            throw new UploadInterruptedException($fileId, $exception);
-        }
+        })->otherwise(static function (mixed $reason) use ($fileId): never {
+            if ($reason instanceof DilnakaApiException || $reason instanceof DilnakaHttpException) {
+                throw new UploadInterruptedException($fileId, $reason);
+            }
+
+            throw $reason instanceof \Throwable ? $reason : new DilnakaHttpException('Presigning parts failed.');
+        });
     }
 
     /**
-     * @param resource $handle
+     * A stream over one part of the file, read from disk as it is sent.
+     *
+     * @throws UploadFailedException when the file no longer holds the part
+     * @throws UploadInterruptedException when the file cannot be opened
      */
-    private function readPart($handle, string $fileId, int $partNumber, int $partSize, int $length): string
+    private function partBody(string $path, string $fileId, int $partNumber, int $offset, int $length): StreamInterface
     {
-        $chunk = stream_get_contents($handle, $length, ($partNumber - 1) * $partSize);
+        try {
+            $source = Utils::streamFor(Utils::tryFopen($path, 'rb'));
+        } catch (\RuntimeException) {
+            throw new UploadInterruptedException($fileId, new FileNotFoundException("Unable to open file: {$path}"));
+        }
 
-        if (!is_string($chunk) || strlen($chunk) !== $length) {
+        // LimitStream would send a short part without complaint; check here.
+        $available = $source->getSize();
+        if ($available === null || $available < $offset + $length) {
+            $source->close();
+
             throw new UploadFailedException($fileId, "the file changed: part {$partNumber} could not be read in full.");
         }
 
-        return $chunk;
+        return new LimitStream($source, $length, $offset);
+    }
+
+    /**
+     * Guzzle options for an upload PUT (the single PUT or one part).
+     *
+     * On the built-in curl client `uploadTimeout` is a stall timeout: the PUT
+     * fails after that many seconds below 1 KiB/s, and a slow but moving
+     * transfer is never cut. An injected client gets it as Guzzle's total
+     * `timeout`, since its handler may not be curl.
+     *
+     * @return array<string, mixed>
+     */
+    private function transferOptions(int $uploadTimeout): array
+    {
+        if (!$this->stallTimeout) {
+            return ['http_errors' => false, 'timeout' => $uploadTimeout];
+        }
+
+        return [
+            'http_errors' => false,
+            // 0 lifts the client-wide total timeout for this request.
+            'timeout' => 0,
+            'connect_timeout' => min($uploadTimeout, self::UPLOAD_CONNECT_TIMEOUT),
+            'curl' => [
+                \CURLOPT_LOW_SPEED_LIMIT => self::STALL_SPEED_LIMIT,
+                \CURLOPT_LOW_SPEED_TIME => $uploadTimeout,
+            ],
+        ];
     }
 
     /**
@@ -865,16 +998,17 @@ class Dilnaka
     }
 
     /**
-     * Seconds before part retry number `$retry` (1-based).
+     * Seconds before part retry number `$retry` (1-based): the server's
+     * Retry-After as sent, else a jittered 1, 2, 4 ... s; 30 s at most.
      */
-    private static function partRetryDelay(int $retry, string $retryAfter): float
+    private function partRetryDelay(int $retry, string $retryAfter): float
     {
         $honoured = self::retryAfterSeconds($retryAfter);
         if ($honoured !== null) {
             return min($honoured, self::MAX_PART_RETRY_DELAY);
         }
 
-        return min(self::PART_RETRY_BASE_DELAY * (2 ** ($retry - 1)), self::MAX_PART_RETRY_DELAY);
+        return min(self::PART_RETRY_BASE_DELAY * (2 ** ($retry - 1)), self::MAX_PART_RETRY_DELAY) * $this->jitter();
     }
 
     /**
@@ -1130,7 +1264,7 @@ class Dilnaka
     /**
      * Send a JSON API call. A 429 or 502/503/504 answer is retried up to
      * `maxRetries` times, waiting for the server's Retry-After when it sends
-     * one and backing off 0.5 s, 1 s, 2 s ... otherwise.
+     * one and backing off a jittered 0.5 s, 1 s, 2 s ... otherwise.
      *
      * @param array<string, mixed> $options
      * @return array<string, mixed>
@@ -1156,14 +1290,68 @@ class Dilnaka
                 $retry < $this->config->maxRetries
                 && in_array($response->getStatusCode(), self::RETRYABLE_STATUSES, true)
             ) {
-                $wait = self::retryAfterSeconds($response->getHeaderLine('Retry-After')) ?? 0.5 * (2 ** $retry);
-                $this->pause(min($wait, self::MAX_RETRY_DELAY));
+                $this->pause($this->retryDelay($retry, $response));
 
                 continue;
             }
 
             return $this->parseResponse($response);
         }
+    }
+
+    /**
+     * send() without blocking, for calls made while parts are in flight:
+     * resolves to the decoded body, rejects with DilnakaApiException or
+     * DilnakaHttpException. Retries wait through Guzzle's `delay`.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function sendAsync(string $method, string $url, array $options = [], int $retry = 0, float $delay = 0.0): PromiseInterface
+    {
+        $request = array_replace_recursive([
+            'headers' => $this->headers(),
+            'http_errors' => false,
+            'timeout' => $this->config->timeout,
+        ], $options);
+        if ($delay > 0) {
+            $request['delay'] = (int) round($delay * 1000);
+        }
+
+        return $this->httpClient->requestAsync($method, $url, $request)->then(
+            function (ResponseInterface $response) use ($method, $url, $options, $retry): array|PromiseInterface {
+                if (
+                    $retry < $this->config->maxRetries
+                    && in_array($response->getStatusCode(), self::RETRYABLE_STATUSES, true)
+                ) {
+                    return $this->sendAsync($method, $url, $options, $retry + 1, $this->retryDelay($retry, $response));
+                }
+
+                return $this->parseResponse($response);
+            },
+            static function (mixed $reason) use ($method, $url): never {
+                $message = $reason instanceof \Throwable ? $reason->getMessage() : 'unknown error';
+
+                throw new DilnakaHttpException(
+                    "{$method} {$url} failed: {$message}",
+                    0,
+                    $reason instanceof \Throwable ? $reason : null,
+                );
+            },
+        );
+    }
+
+    /**
+     * Seconds before JSON API retry number `$retry` (0-based): the server's
+     * Retry-After as sent, else a jittered 0.5, 1, 2 ... s; 60 s at most.
+     */
+    private function retryDelay(int $retry, ResponseInterface $response): float
+    {
+        $honoured = self::retryAfterSeconds($response->getHeaderLine('Retry-After'));
+        if ($honoured !== null) {
+            return min($honoured, self::MAX_RETRY_DELAY);
+        }
+
+        return min(0.5 * (2 ** $retry), self::MAX_RETRY_DELAY) * $this->jitter();
     }
 
     /**

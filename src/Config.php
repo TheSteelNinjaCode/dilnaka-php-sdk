@@ -18,13 +18,16 @@ final class Config
     /** Seconds allowed for each JSON API call. */
     public const DEFAULT_TIMEOUT = 60;
 
-    /** Seconds allowed for the single PUT or each multipart part PUT. */
+    /**
+     * Seconds the single PUT or a multipart part PUT may go without progress
+     * (a stall timeout; a total timeout with an injected HTTP client).
+     */
     public const DEFAULT_UPLOAD_TIMEOUT = 300;
 
     /** Files at or above this many bytes use a resumable multipart upload. */
     public const DEFAULT_MULTIPART_THRESHOLD = 16 * 1024 * 1024;
 
-    /** Multipart parts in flight at once; each holds one part buffer. */
+    /** Multipart parts in flight at once; each streams its part from disk. */
     public const DEFAULT_UPLOAD_CONCURRENCY = 4;
     public const MAX_UPLOAD_CONCURRENCY = 16;
 
