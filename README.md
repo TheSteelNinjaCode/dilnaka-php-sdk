@@ -1,6 +1,6 @@
 # Dilnaka PHP SDK
 
-PHP SDK for Dilnaka Storage (`https://dilnaka.storage.tsnc.tech`), version 0.1.0.
+PHP SDK for Dilnaka Storage (`https://dilnaka.storage.tsnc.tech`), version 0.2.0.
 
 The SDK never receives storage credentials. It asks Dilnaka for presigned URLs,
 sends the bytes straight to storage, and tells Dilnaka when the upload is done.

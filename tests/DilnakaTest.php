@@ -99,7 +99,7 @@ final class DilnakaTest extends TestCase
             'metadata' => ['origin' => 'tests'],
         ], $this->decode((string) $presign->getBody()));
         self::assertSame('dlk_dev_test_key', substr($presign->getHeaderLine('Authorization'), 7));
-        self::assertSame('dilnaka-php/0.1.0', $presign->getHeaderLine('User-Agent'));
+        self::assertSame('dilnaka-php/0.2.0', $presign->getHeaderLine('User-Agent'));
 
         $put = $history[1]['request'];
         self::assertSame('PUT', $put->getMethod());
