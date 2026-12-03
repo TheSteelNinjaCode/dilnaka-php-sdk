@@ -13,6 +13,8 @@ use Dilnaka\Exception\UploadCancelledException;
 use Dilnaka\Exception\UploadFailedException;
 use Dilnaka\Exception\UploadInterruptedException;
 use Dilnaka\Value\DeletedFile;
+use Dilnaka\Value\DeletedFolder;
+use Dilnaka\Value\Folder;
 use Dilnaka\Value\MultipartUpload;
 use Dilnaka\Value\MultipartUploadPart;
 use Dilnaka\Value\UploadProgress;
@@ -99,7 +101,7 @@ final class DilnakaTest extends TestCase
             'metadata' => ['origin' => 'tests'],
         ], $this->decode((string) $presign->getBody()));
         self::assertSame('dlk_dev_test_key', substr($presign->getHeaderLine('Authorization'), 7));
-        self::assertSame('dilnaka-php/0.2.0', $presign->getHeaderLine('User-Agent'));
+        self::assertSame('dilnaka-php/0.3.0', $presign->getHeaderLine('User-Agent'));
 
         $put = $history[1]['request'];
         self::assertSame('PUT', $put->getMethod());
@@ -1223,6 +1225,315 @@ final class DilnakaTest extends TestCase
         ], array_map(static fn (array $entry): string => (string) $entry['request']->getUri(), $history));
     }
 
+    // ---------------------------------------------------------------- folders
+
+    public function testFileParsesFolderIdAndFolder(): void
+    {
+        $history = [];
+        $withoutFolder = $this->filePayload();
+        unset($withoutFolder['folder']);
+        $client = $this->makeClient([
+            $this->json($this->filePayload(['folderId' => 'fld_2026', 'folder' => 'invoices/2026'])),
+            $this->json($this->filePayload(['folderId' => null, 'folder' => ''])),
+            $this->json($withoutFolder),
+            $this->json($this->filePayload(['folderId' => 7])),
+        ], $history);
+
+        $nested = $client->getFile('file_123');
+        self::assertSame('fld_2026', $nested->folderId);
+        self::assertSame('invoices/2026', $nested->folder);
+
+        $root = $client->getFile('file_123');
+        self::assertNull($root->folderId);
+        self::assertSame('', $root->folder);
+
+        foreach (['"folder"', '"folderId" must be a string'] as $field) {
+            try {
+                $client->getFile('file_123');
+                self::fail("Expected an API error naming {$field}.");
+            } catch (DilnakaApiException $exception) {
+                self::assertStringContainsString($field, $exception->getMessage());
+            }
+        }
+    }
+
+    public function testListFilesSendsFolder(): void
+    {
+        $history = [];
+        $client = $this->makeClient([
+            $this->json(['files' => [$this->filePayload(['folderId' => 'fld_2026', 'folder' => 'invoices/2026'])]]),
+            $this->json(['files' => []]),
+            $this->json(['files' => []]),
+        ], $history);
+
+        $files = $client->listFiles(null, 'invoices/2026');
+        self::assertSame('invoices/2026', $files[0]->folder);
+        $client->listFiles(10, '');
+        $client->listFiles(folder: 'a b&c');
+
+        self::assertSame([
+            self::API . '/v1/files?folder=invoices%2F2026',
+            self::API . '/v1/files?limit=10&folder=',
+            self::API . '/v1/files?folder=a%20b%26c',
+        ], array_map(static fn (array $entry): string => (string) $entry['request']->getUri(), $history));
+    }
+
+    public function testMoveFile(): void
+    {
+        $history = [];
+        $client = $this->makeClient([
+            $this->json($this->filePayload(['folderId' => 'fld_2026', 'folder' => 'invoices/2026'])),
+            $this->json($this->filePayload(['folderId' => null, 'folder' => ''])),
+        ], $history);
+
+        $moved = $client->moveFile('a/b', 'invoices/2026');
+        self::assertSame('fld_2026', $moved->folderId);
+        self::assertSame('invoices/2026', $moved->folder);
+
+        $root = $client->moveFile('file_123', '');
+        self::assertNull($root->folderId);
+
+        self::assertSame('PATCH', $history[0]['request']->getMethod());
+        self::assertSame(self::API . '/v1/files/a%2Fb', (string) $history[0]['request']->getUri());
+        self::assertSame(['folder' => 'invoices/2026'], $this->decode((string) $history[0]['request']->getBody()));
+        self::assertSame(['folder' => ''], $this->decode((string) $history[1]['request']->getBody()));
+
+        try {
+            $client->moveFile(' ', 'x');
+            self::fail('Expected invalid fileId exception.');
+        } catch (\InvalidArgumentException $exception) {
+            self::assertSame('fileId is required.', $exception->getMessage());
+        }
+        self::assertCount(2, $history);
+    }
+
+    public function testListFolders(): void
+    {
+        $history = [];
+        $client = $this->makeClient([
+            $this->json(['folders' => [
+                $this->folderPayload(),
+                $this->folderPayload(['id' => 'fld_2026', 'name' => '2026', 'path' => 'invoices/2026', 'parentId' => 'fld_invoices']),
+            ]]),
+            $this->json(['folders' => []]),
+            $this->json(['folders' => []]),
+            $this->json([$this->folderPayload()]),
+        ], $history);
+
+        $folders = $client->listFolders();
+        self::assertContainsOnlyInstancesOf(Folder::class, $folders);
+        self::assertSame(['fld_invoices', 'fld_2026'], array_map(static fn (Folder $folder) => $folder->id, $folders));
+        self::assertSame('invoices', $folders[0]->name);
+        self::assertSame('invoices', $folders[0]->path);
+        self::assertNull($folders[0]->parentId);
+        self::assertSame('fld_invoices', $folders[1]->parentId);
+        self::assertSame('invoices/2026', $folders[1]->path);
+        self::assertEquals(new \DateTimeImmutable('2026-12-01T10:00:00Z'), $folders[0]->createdAt);
+        self::assertEquals(new \DateTimeImmutable('2026-12-02T11:30:00Z'), $folders[0]->updatedAt);
+
+        self::assertSame([], $client->listFolders('a b/c', true));
+        self::assertSame([], $client->listFolders(null, true));
+
+        try {
+            $client->listFolders();
+            self::fail('Expected DilnakaApiException.');
+        } catch (DilnakaApiException $exception) {
+            self::assertStringContainsString('"folders"', $exception->getMessage());
+        }
+
+        self::assertSame(['GET', 'GET', 'GET', 'GET'], array_map(static fn (array $entry): string => $entry['request']->getMethod(), $history));
+        self::assertSame([
+            self::API . '/v1/folders',
+            self::API . '/v1/folders?parent=a%20b%2Fc&recursive=true',
+            self::API . '/v1/folders?recursive=true',
+            self::API . '/v1/folders',
+        ], array_map(static fn (array $entry): string => (string) $entry['request']->getUri(), $history));
+    }
+
+    public function testCreateFolder(): void
+    {
+        $history = [];
+        $client = $this->makeClient([
+            $this->json($this->folderPayload(['id' => 'fld_2026', 'name' => '2026', 'path' => 'invoices/2026', 'parentId' => 'fld_invoices'])),
+        ], $history);
+
+        $folder = $client->createFolder('invoices/2026');
+        self::assertInstanceOf(Folder::class, $folder);
+        self::assertSame(['fld_2026', '2026', 'invoices/2026', 'fld_invoices'], [
+            $folder->id, $folder->name, $folder->path, $folder->parentId,
+        ]);
+
+        self::assertSame('POST', $history[0]['request']->getMethod());
+        self::assertSame(self::API . '/v1/folders', (string) $history[0]['request']->getUri());
+        self::assertSame(['path' => 'invoices/2026'], $this->decode((string) $history[0]['request']->getBody()));
+
+        foreach (['', '   '] as $path) {
+            try {
+                $client->createFolder($path);
+                self::fail('Expected invalid path exception.');
+            } catch (\InvalidArgumentException $exception) {
+                self::assertSame('path is required.', $exception->getMessage());
+            }
+        }
+        self::assertCount(1, $history);
+    }
+
+    public function testGetRenameAndMoveFolder(): void
+    {
+        $history = [];
+        $client = $this->makeClient([
+            $this->json($this->folderPayload()),
+            $this->json($this->folderPayload(['name' => 'bills', 'path' => 'bills'])),
+            $this->json($this->folderPayload(['path' => 'archive/invoices', 'parentId' => 'fld_archive'])),
+            $this->json($this->folderPayload()),
+            $this->json($this->folderPayload(['createdAt' => 'not a timestamp'])),
+        ], $history);
+
+        $folder = $client->getFolder('a/b');
+        self::assertSame('fld_invoices', $folder->id);
+
+        $renamed = $client->renameFolder('fld_invoices', 'bills');
+        self::assertSame(['bills', 'bills'], [$renamed->name, $renamed->path]);
+
+        $moved = $client->moveFolder('fld_invoices', 'archive');
+        self::assertSame(['archive/invoices', 'fld_archive'], [$moved->path, $moved->parentId]);
+
+        $atRoot = $client->moveFolder('fld_invoices', '');
+        self::assertNull($atRoot->parentId);
+
+        try {
+            $client->getFolder('fld_invoices');
+            self::fail('Expected an API error naming "createdAt".');
+        } catch (DilnakaApiException $exception) {
+            self::assertStringContainsString('"createdAt"', $exception->getMessage());
+        }
+
+        $requests = array_map(fn (array $entry): array => [
+            $entry['request']->getMethod(),
+            (string) $entry['request']->getUri(),
+            (string) $entry['request']->getBody() === '' ? null : $this->decode((string) $entry['request']->getBody()),
+        ], $history);
+        self::assertSame([
+            ['GET', self::API . '/v1/folders/a%2Fb', null],
+            ['PATCH', self::API . '/v1/folders/fld_invoices', ['name' => 'bills']],
+            ['PATCH', self::API . '/v1/folders/fld_invoices', ['parent' => 'archive']],
+            ['PATCH', self::API . '/v1/folders/fld_invoices', ['parent' => '']],
+            ['GET', self::API . '/v1/folders/fld_invoices', null],
+        ], $requests);
+
+        foreach ([
+            fn () => $client->getFolder(''),
+            fn () => $client->renameFolder(' ', 'x'),
+            fn () => $client->moveFolder('', 'x'),
+            fn () => $client->deleteFolder(''),
+        ] as $call) {
+            try {
+                $call();
+                self::fail('Expected invalid folderId exception.');
+            } catch (\InvalidArgumentException $exception) {
+                self::assertSame('folderId is required.', $exception->getMessage());
+            }
+        }
+        self::assertCount(5, $history);
+    }
+
+    public function testDeleteFolderIsTypedAndRecursiveOnlyWhenAsked(): void
+    {
+        $history = [];
+        $client = $this->makeClient([
+            $this->json(['success' => true, 'deleted' => true, 'folderId' => 'fld_empty', 'deletedFolders' => 1, 'deletedFiles' => 0]),
+            $this->json(['success' => true, 'deleted' => true, 'folderId' => 'fld_invoices', 'deletedFolders' => 3, 'deletedFiles' => 12]),
+            $this->json(['success' => true, 'deleted' => true, 'folderId' => 'fld_invoices', 'deletedFolders' => 3]),
+        ], $history);
+
+        $deleted = $client->deleteFolder('fld_empty');
+        self::assertInstanceOf(DeletedFolder::class, $deleted);
+        self::assertSame([true, 'fld_empty', 1, 0], [
+            $deleted->deleted, $deleted->folderId, $deleted->deletedFolders, $deleted->deletedFiles,
+        ]);
+
+        $recursive = $client->deleteFolder('fld_invoices', true);
+        self::assertSame([3, 12], [$recursive->deletedFolders, $recursive->deletedFiles]);
+
+        try {
+            $client->deleteFolder('fld_invoices', true);
+            self::fail('Expected an API error naming "deletedFiles".');
+        } catch (DilnakaApiException $exception) {
+            self::assertStringContainsString('"deletedFiles"', $exception->getMessage());
+        }
+
+        self::assertSame(['DELETE', 'DELETE', 'DELETE'], array_map(static fn (array $entry): string => $entry['request']->getMethod(), $history));
+        self::assertSame([
+            self::API . '/v1/folders/fld_empty',
+            self::API . '/v1/folders/fld_invoices?recursive=true',
+            self::API . '/v1/folders/fld_invoices?recursive=true',
+        ], array_map(static fn (array $entry): string => (string) $entry['request']->getUri(), $history));
+    }
+
+    public function testUploadSendsFolderIdOnlyWhenSet(): void
+    {
+        $history = [];
+        $client = $this->makeClient([
+            $this->json($this->presignPayload()),
+            new Response(200),
+            $this->json($this->filePayload(['folderId' => 'fld_2026', 'folder' => 'invoices/2026'])),
+            $this->json($this->presignPayload()),
+            new Response(200),
+            $this->json($this->filePayload()),
+        ], $history);
+        $path = $this->file('sdk-test.txt', "upload test body\n");
+
+        $uploaded = $client->upload($path, ['folderId' => 'fld_2026']);
+        self::assertSame('fld_2026', $uploaded->folderId);
+        self::assertSame('invoices/2026', $uploaded->folder);
+        self::assertSame([
+            'filename' => 'sdk-test.txt',
+            'contentType' => 'text/plain',
+            'size' => 17,
+            'folder' => 'uploads',
+            'folderId' => 'fld_2026',
+        ], $this->decode((string) $history[0]['request']->getBody()));
+
+        $client->upload($path, ['folder' => '']);
+        self::assertSame([
+            'filename' => 'sdk-test.txt',
+            'contentType' => 'text/plain',
+            'size' => 17,
+            'folder' => '',
+        ], $this->decode((string) $history[3]['request']->getBody()));
+
+        foreach (['', 42] as $folderId) {
+            try {
+                $client->upload($path, ['folderId' => $folderId]);
+                self::fail('Expected invalid folderId exception.');
+            } catch (\InvalidArgumentException $exception) {
+                self::assertSame('folderId must be a non-empty string.', $exception->getMessage());
+            }
+        }
+        self::assertCount(6, $history);
+    }
+
+    public function testMultipartUploadSendsFolderId(): void
+    {
+        $calls = [];
+        $client = $this->makeRoutedClient($this->storage(4, 5, $this->okPut(), $calls));
+
+        $client->upload($this->file('big.bin', self::CONTENTS), [
+            'multipartThreshold' => 10,
+            'folder' => 'ignored',
+            'folderId' => 'fld_2026',
+        ]);
+
+        self::assertSame(self::API . '/v1/uploads/multipart/create', $calls[0]['url']);
+        self::assertSame([
+            'filename' => 'big.bin',
+            'contentType' => 'application/octet-stream',
+            'size' => 20,
+            'folder' => 'ignored',
+            'folderId' => 'fld_2026',
+        ], $this->decode($calls[0]['body']));
+    }
+
     public function testRemovedSpellingsAreGone(): void
     {
         foreach ([
@@ -1529,6 +1840,24 @@ final class DilnakaTest extends TestCase
             'publicUrl' => null,
             'etag' => '"abc"',
             'metadata' => (object) [],
+            'folderId' => 'fld_uploads',
+            'folder' => 'uploads',
+        ], $overrides);
+    }
+
+    /**
+     * @param array<string, mixed> $overrides
+     * @return array<string, mixed>
+     */
+    private function folderPayload(array $overrides = []): array
+    {
+        return array_replace([
+            'id' => 'fld_invoices',
+            'name' => 'invoices',
+            'path' => 'invoices',
+            'parentId' => null,
+            'createdAt' => '2026-12-01T10:00:00Z',
+            'updatedAt' => '2026-12-02T11:30:00Z',
         ], $overrides);
     }
 

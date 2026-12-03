@@ -13,7 +13,9 @@ use Dilnaka\Exception\UploadCancelledException;
 use Dilnaka\Exception\UploadFailedException;
 use Dilnaka\Exception\UploadInterruptedException;
 use Dilnaka\Value\DeletedFile;
+use Dilnaka\Value\DeletedFolder;
 use Dilnaka\Value\FileAccessUrl;
+use Dilnaka\Value\Folder;
 use Dilnaka\Value\MultipartUpload;
 use Dilnaka\Value\MultipartUploadPart;
 use Dilnaka\Value\PresignedParts;
@@ -42,7 +44,7 @@ use Psr\Http\Message\StreamInterface;
  */
 class Dilnaka
 {
-    public const VERSION = '0.2.0';
+    public const VERSION = '0.3.0';
 
     /** The server accepts at most this many part numbers per presign call. */
     private const MAX_PARTS_PER_PRESIGN = 500;
@@ -74,7 +76,7 @@ class Dilnaka
     ];
 
     private const UPLOAD_OPTIONS = [
-        'folder', 'filename', 'contentType', 'metadata', 'multipartThreshold', 'uploadTimeout',
+        'folder', 'folderId', 'filename', 'contentType', 'metadata', 'multipartThreshold', 'uploadTimeout',
         'onProgress', 'onSessionStarted', 'shouldCancel',
     ];
 
@@ -132,6 +134,7 @@ class Dilnaka
      *
      * @param array{
      *   folder?: string,
+     *   folderId?: string,
      *   filename?: string,
      *   contentType?: string,
      *   metadata?: array<string, mixed>,
@@ -161,6 +164,13 @@ class Dilnaka
 
         $contentType = $options['contentType'] ?? MimeType::fromFilename($filename) ?? 'application/octet-stream';
         $folder = $options['folder'] ?? 'uploads';
+        if (!is_string($folder)) {
+            throw new \InvalidArgumentException('folder must be a string.');
+        }
+        $folderId = $options['folderId'] ?? null;
+        if ($folderId !== null && (!is_string($folderId) || trim($folderId) === '')) {
+            throw new \InvalidArgumentException('folderId must be a non-empty string.');
+        }
         $metadata = $options['metadata'] ?? null;
 
         $threshold = $options['multipartThreshold'] ?? $this->config->multipartThreshold;
@@ -171,10 +181,10 @@ class Dilnaka
         $this->throwIfCancelled($run, null);
 
         if ($size < $threshold) {
-            return $this->singleUpload($path, $filename, $contentType, $size, $folder, $metadata, $run);
+            return $this->singleUpload($path, $filename, $contentType, $size, $folder, $folderId, $metadata, $run);
         }
 
-        $session = $this->createMultipartUpload($filename, $contentType, $size, $folder, $metadata);
+        $session = $this->createMultipartUpload($filename, $contentType, $size, $folder, $metadata, $folderId);
         if (isset($options['onSessionStarted'])) {
             ($options['onSessionStarted'])($session);
         }
@@ -259,6 +269,9 @@ class Dilnaka
     }
 
     /**
+     * `$folder` is a path created on demand (`""` or `/` is the root);
+     * `$folderId`, when given, names an existing folder and wins over it.
+     *
      * @param array<string, mixed>|null $metadata
      */
     public function createPresignedUpload(
@@ -267,8 +280,12 @@ class Dilnaka
         int $size,
         string $folder = 'uploads',
         ?array $metadata = null,
+        ?string $folderId = null,
     ): PresignedUpload {
-        $data = $this->post('/v1/uploads/presign', $this->uploadPayload($filename, $contentType, $size, $folder, $metadata));
+        $data = $this->post(
+            '/v1/uploads/presign',
+            $this->uploadPayload($filename, $contentType, $size, $folder, $folderId, $metadata),
+        );
 
         $headers = [];
         foreach (self::requireArray($data, 'headers') as $name => $value) {
@@ -294,6 +311,8 @@ class Dilnaka
     }
 
     /**
+     * `$folder` and `$folderId` as for createPresignedUpload().
+     *
      * @param array<string, mixed>|null $metadata
      */
     public function createMultipartUpload(
@@ -302,10 +321,11 @@ class Dilnaka
         int $size,
         string $folder = 'uploads',
         ?array $metadata = null,
+        ?string $folderId = null,
     ): MultipartUpload {
         $data = $this->post(
             '/v1/uploads/multipart/create',
-            $this->uploadPayload($filename, $contentType, $size, $folder, $metadata),
+            $this->uploadPayload($filename, $contentType, $size, $folder, $folderId, $metadata),
         );
 
         return new MultipartUpload(
@@ -449,23 +469,28 @@ class Dilnaka
     }
 
     /**
-     * The newest files: 100 unless `$limit` (1 to 500) says otherwise.
+     * The newest files: 100 unless `$limit` (1 to 500) says otherwise. With
+     * `$folder` (a path; `""` or `/` is the root) only the files directly in
+     * that folder; without it, every file.
      *
      * @return list<UploadedFile>
      */
-    public function listFiles(?int $limit = null): array
+    public function listFiles(?int $limit = null, ?string $folder = null): array
     {
-        $query = '';
+        $query = [];
         if ($limit !== null) {
             if ($limit < 1 || $limit > self::MAX_LIST_LIMIT) {
                 throw new \InvalidArgumentException('limit must be between 1 and ' . self::MAX_LIST_LIMIT . '.');
             }
 
-            $query = '?' . http_build_query(['limit' => $limit]);
+            $query['limit'] = $limit;
+        }
+        if ($folder !== null) {
+            $query['folder'] = $folder;
         }
 
         $files = [];
-        foreach (self::requireList($this->get('/v1/files' . $query), 'files') as $item) {
+        foreach (self::requireList($this->get('/v1/files' . self::queryString($query)), 'files') as $item) {
             if (!is_array($item)) {
                 throw new DilnakaApiException('Dilnaka API response field "files" must hold objects.');
             }
@@ -515,6 +540,100 @@ class Dilnaka
     }
 
     /**
+     * Move a file into `$folder`, a path created when missing (`""` or `/` is
+     * the root). Its storage key and public URL do not change.
+     */
+    public function moveFile(string $fileId, string $folder): UploadedFile
+    {
+        return self::uploadedFile(
+            $this->patch('/v1/files/' . rawurlencode($this->requireFileId($fileId)), ['folder' => $folder])
+        );
+    }
+
+    /**
+     * The folders directly in `$parent` (a path; the root when null), or every
+     * folder below it when `$recursive`.
+     *
+     * @return list<Folder>
+     */
+    public function listFolders(?string $parent = null, bool $recursive = false): array
+    {
+        $query = [];
+        if ($parent !== null) {
+            $query['parent'] = $parent;
+        }
+        if ($recursive) {
+            $query['recursive'] = 'true';
+        }
+
+        $folders = [];
+        foreach (self::requireList($this->get('/v1/folders' . self::queryString($query)), 'folders') as $item) {
+            if (!is_array($item)) {
+                throw new DilnakaApiException('Dilnaka API response field "folders" must hold objects.');
+            }
+            $folders[] = self::folder($item);
+        }
+
+        return $folders;
+    }
+
+    /**
+     * Create the folder at `$path` and any missing parents. Idempotent: an
+     * existing folder is returned as it is.
+     */
+    public function createFolder(string $path): Folder
+    {
+        if (trim($path) === '') {
+            throw new \InvalidArgumentException('path is required.');
+        }
+
+        return self::folder($this->post('/v1/folders', ['path' => $path]));
+    }
+
+    public function getFolder(string $folderId): Folder
+    {
+        return self::folder($this->get('/v1/folders/' . rawurlencode($this->requireFolderId($folderId))));
+    }
+
+    /**
+     * Rename a folder; every path below it follows.
+     */
+    public function renameFolder(string $folderId, string $name): Folder
+    {
+        return self::folder(
+            $this->patch('/v1/folders/' . rawurlencode($this->requireFolderId($folderId)), ['name' => $name])
+        );
+    }
+
+    /**
+     * Move a folder under `$parent`, a path created when missing (`""` or `/`
+     * is the root); every path below it follows.
+     */
+    public function moveFolder(string $folderId, string $parent): Folder
+    {
+        return self::folder(
+            $this->patch('/v1/folders/' . rawurlencode($this->requireFolderId($folderId)), ['parent' => $parent])
+        );
+    }
+
+    /**
+     * Delete a folder. Without `$recursive` a folder that holds subfolders or
+     * files is refused (409); with it, everything below goes too.
+     */
+    public function deleteFolder(string $folderId, bool $recursive = false): DeletedFolder
+    {
+        $query = $recursive ? self::queryString(['recursive' => 'true']) : '';
+        $data = $this->delete('/v1/folders/' . rawurlencode($this->requireFolderId($folderId)) . $query);
+
+        return new DeletedFolder(
+            deleted: self::requireBool($data, 'deleted'),
+            folderId: self::requireString($data, 'folderId'),
+            deletedFolders: self::requireInt($data, 'deletedFolders'),
+            deletedFiles: self::requireInt($data, 'deletedFiles'),
+        );
+    }
+
+    /**
      * Wait `$seconds` before a retry. The one place the client sleeps, so
      * tests replace it to run retry paths without real delays.
      */
@@ -546,10 +665,11 @@ class Dilnaka
         string $contentType,
         int $size,
         string $folder,
+        ?string $folderId,
         ?array $metadata,
         array $run,
     ): UploadedFile {
-        $presigned = $this->createPresignedUpload($filename, $contentType, $size, $folder, $metadata);
+        $presigned = $this->createPresignedUpload($filename, $contentType, $size, $folder, $metadata, $folderId);
         $this->throwIfCancelled($run, $presigned->fileId);
 
         $headers = $presigned->headers;
@@ -1084,18 +1204,46 @@ class Dilnaka
         return $fileId;
     }
 
+    private function requireFolderId(string $folderId): string
+    {
+        $folderId = trim($folderId);
+        if ($folderId === '') {
+            throw new \InvalidArgumentException('folderId is required.');
+        }
+
+        return $folderId;
+    }
+
+    /**
+     * @param array<string, scalar> $query
+     */
+    private static function queryString(array $query): string
+    {
+        return $query === [] ? '' : '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+    }
+
     /**
      * @param array<string, mixed>|null $metadata
      * @return array<string, mixed>
      */
-    private function uploadPayload(string $filename, string $contentType, int $size, string $folder, ?array $metadata): array
-    {
+    private function uploadPayload(
+        string $filename,
+        string $contentType,
+        int $size,
+        string $folder,
+        ?string $folderId,
+        ?array $metadata,
+    ): array {
         $payload = [
             'filename' => $filename,
             'contentType' => $contentType,
             'size' => $size,
             'folder' => $folder,
         ];
+
+        if ($folderId !== null) {
+            $payload['folderId'] = $folderId;
+        }
 
         if ($metadata !== null && $metadata !== []) {
             if (array_is_list($metadata)) {
@@ -1122,6 +1270,23 @@ class Dilnaka
             publicUrl: self::optionalString($data, 'publicUrl'),
             etag: self::optionalString($data, 'etag'),
             metadata: self::requireArray($data, 'metadata'),
+            folderId: self::optionalString($data, 'folderId'),
+            folder: self::requireString($data, 'folder'),
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    private static function folder(array $data): Folder
+    {
+        return new Folder(
+            id: self::requireString($data, 'id'),
+            name: self::requireString($data, 'name'),
+            path: self::requireString($data, 'path'),
+            parentId: self::optionalString($data, 'parentId'),
+            createdAt: self::requireTimestamp($data, 'createdAt'),
+            updatedAt: self::requireTimestamp($data, 'updatedAt'),
         );
     }
 
@@ -1251,6 +1416,15 @@ class Dilnaka
     private function post(string $path, array $payload): array
     {
         return $this->send('POST', $this->config->baseUrl . $path, ['json' => $payload]);
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     * @return array<string, mixed>
+     */
+    private function patch(string $path, array $payload): array
+    {
+        return $this->send('PATCH', $this->config->baseUrl . $path, ['json' => $payload]);
     }
 
     /**

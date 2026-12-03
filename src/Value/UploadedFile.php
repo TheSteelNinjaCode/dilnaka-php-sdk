@@ -19,6 +19,8 @@ final class UploadedFile
         public readonly ?string $publicUrl,
         public readonly ?string $etag,
         public readonly array $metadata,
+        public readonly ?string $folderId,
+        public readonly string $folder,
     ) {
     }
 }

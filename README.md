@@ -1,6 +1,6 @@
 # Dilnaka PHP SDK
 
-PHP SDK for Dilnaka Storage (`https://dilnaka.storage.tsnc.tech`), version 0.2.0.
+PHP SDK for Dilnaka Storage (`https://dilnaka.storage.tsnc.tech`), version 0.3.0.
 
 The SDK never receives storage credentials. It asks Dilnaka for presigned URLs,
 sends the bytes straight to storage, and tells Dilnaka when the upload is done.
@@ -73,7 +73,7 @@ waits use Guzzle's `delay` request option.
 
 ```php
 $uploaded = $client->upload('./avatar.png', [
-    'folder' => 'avatars',                // default "uploads"
+    'folder' => 'avatars',                // a path, default "uploads"; "" or "/" is the root
     'filename' => 'profile.png',          // stored name; default the path's base name
     'contentType' => 'image/png',         // default guessed from the name
     'metadata' => ['userId' => 42],       // JSON object
@@ -86,7 +86,8 @@ Upload options:
 
 | Option | Meaning |
 |---|---|
-| `folder` | default `"uploads"` |
+| `folder` | a path, created on demand; default `"uploads"`; `""` or `"/"` is the app's root |
+| `folderId` | an existing folder's id; sent only when set, and wins over `folder` |
 | `filename` | stored name; default the path's base name |
 | `contentType` | default guessed from the name, else `application/octet-stream` |
 | `metadata` | JSON object (array with string keys) |
@@ -171,8 +172,12 @@ with `abortMultipartUpload()`.
 ## Files
 
 ```php
-$files = $client->listFiles();       // newest 100; listFiles(500) for up to 500
-$file = $client->getFile('file_123');
+$files = $client->listFiles();                      // newest 100; listFiles(500) for up to 500
+$files = $client->listFiles(folder: 'invoices/2026'); // only the files directly in that folder
+$files = $client->listFiles(folder: '');            // only the files at the root
+$file = $client->getFile('file_123');               // $file->folderId, $file->folder
+
+$moved = $client->moveFile('file_123', 'archive/2025'); // created when missing; '' is the root
 
 $access = $client->getFileAccessUrl('file_123', 600); // FileAccessUrl
 echo $access->url . ' ' . ($access->isTemporary ? $access->expiresIn : 'public') . PHP_EOL;
@@ -180,6 +185,40 @@ echo $access->url . ' ' . ($access->isTemporary ? $access->expiresIn : 'public')
 $deleted = $client->deleteFile('file_123');           // DeletedFile
 echo $deleted->deleted ? "deleted {$deleted->fileId}" : 'kept';
 ```
+
+## Folders
+
+An app's files live in a tree of folders. A folder's `path` (`invoices/2026`,
+no leading or trailing slash) is computed from the tree, so renaming or moving
+a folder updates every path below it in one step; storage keys and public URLs
+never change. A file at the root has `folderId` `null` and `folder` `""`.
+
+```php
+use Dilnaka\Value\Folder;
+
+$folder = $client->createFolder('invoices/2026');  // creates missing parents; idempotent
+echo "{$folder->id} {$folder->path} {$folder->parentId}" . PHP_EOL;
+
+$top = $client->listFolders();                      // folders at the root
+$all = $client->listFolders('invoices', true);     // every folder below invoices
+$folder = $client->getFolder($folder->id);
+
+$client->renameFolder($folder->id, '2026-q1');      // invoices/2026-q1
+$client->moveFolder($folder->id, 'archive');        // archive/2026-q1; '' moves it to the root
+
+$client->upload('./march.pdf', ['folderId' => $folder->id]); // or ['folder' => 'archive/2026-q1']
+
+$deleted = $client->deleteFolder($folder->id);      // 409 unless the folder is empty
+$deleted = $client->deleteFolder($folder->id, true); // with its subfolders and files
+echo "{$deleted->deletedFolders} folders, {$deleted->deletedFiles} files" . PHP_EOL;
+```
+
+Folder names are unique per parent ignoring case, at most 255 characters, with
+no `/`, `\`, `.` or `..`; folders nest at most 32 deep. Folders belong to the
+app and every API key sees them. Listing and reading need `files:read`;
+creating, renaming and moving folders or files need `uploads:create`;
+deleting needs `files:delete`. A namespaced key cannot delete a folder that
+holds another namespace's files (`409`).
 
 ## API
 
@@ -190,17 +229,24 @@ High level:
 
 One HTTP call each:
 
-- `createPresignedUpload(string $filename, string $contentType, int $size, string $folder = 'uploads', ?array $metadata = null): PresignedUpload`
+- `createPresignedUpload(string $filename, string $contentType, int $size, string $folder = 'uploads', ?array $metadata = null, ?string $folderId = null): PresignedUpload`
 - `completeUpload(string $fileId): UploadedFile`
-- `createMultipartUpload(string $filename, string $contentType, int $size, string $folder = 'uploads', ?array $metadata = null): MultipartUpload`
+- `createMultipartUpload(string $filename, string $contentType, int $size, string $folder = 'uploads', ?array $metadata = null, ?string $folderId = null): MultipartUpload`
 - `presignMultipartParts(string $fileId, array $partNumbers): PresignedParts` (at most 500 parts)
 - `getMultipartUploadStatus(string $fileId): UploadStatus`
 - `completeMultipartUpload(string $fileId, array $parts): UploadedFile` (a list of `MultipartUploadPart`)
 - `abortMultipartUpload(string $fileId): UploadedFile`
-- `listFiles(?int $limit = null): array` (a list of `UploadedFile`)
+- `listFiles(?int $limit = null, ?string $folder = null): array` (a list of `UploadedFile`; `$folder` `""` is the root)
 - `getFile(string $fileId): UploadedFile`
 - `getFileAccessUrl(string $fileId, ?int $expiresIn = null): FileAccessUrl`
 - `deleteFile(string $fileId): DeletedFile`
+- `moveFile(string $fileId, string $folder): UploadedFile`
+- `listFolders(?string $parent = null, bool $recursive = false): array` (a list of `Folder`)
+- `createFolder(string $path): Folder`
+- `getFolder(string $folderId): Folder`
+- `renameFolder(string $folderId, string $name): Folder`
+- `moveFolder(string $folderId, string $parent): Folder` (`""` is the root)
+- `deleteFolder(string $folderId, bool $recursive = false): DeletedFolder`
 
 Values (`Dilnaka\Value`, read-only):
 
@@ -212,12 +258,14 @@ Values (`Dilnaka\Value`, read-only):
 | `UploadedPart` | `partNumber`, `etag`, `size` |
 | `MultipartUploadPart` | `partNumber`, `etag` |
 | `UploadStatus` | `fileId`, `status` (`pending`, `uploaded`, `failed`), `size`, `partSize`, `partCount`, `uploadedParts`, `missingParts`, `uploadedBytes`, `sessionExpiresAt` (nullable), `failureReason` (nullable), `file` (nullable) |
-| `UploadedFile` | `id`, `key`, `status`, `originalName`, `contentType`, `size`, `publicUrl`, `etag`, `metadata` |
+| `UploadedFile` | `id`, `key`, `status`, `originalName`, `contentType`, `size`, `publicUrl`, `etag`, `metadata`, `folderId` (nullable), `folder` |
 | `FileAccessUrl` | `fileId`, `url`, `expiresIn` (nullable), `isTemporary` |
 | `DeletedFile` | `deleted`, `fileId`, `file` |
+| `Folder` | `id`, `name`, `path`, `parentId` (nullable), `createdAt`, `updatedAt` |
+| `DeletedFolder` | `deleted`, `folderId`, `deletedFolders`, `deletedFiles` |
 | `UploadProgress` | `fileId`, `uploadedBytes`, `totalBytes`, `partNumber` (nullable) |
 
-`sessionExpiresAt` is a `DateTimeImmutable`.
+`sessionExpiresAt`, `createdAt` and `updatedAt` are `DateTimeImmutable`.
 
 ## Errors
 
@@ -235,7 +283,7 @@ Every exception the SDK defines extends `Dilnaka\Exception\DilnakaException`:
 
 An invalid argument is the one exception to that rule: it throws PHP's own
 `\InvalidArgumentException`, which does not extend `DilnakaException`. That
-covers an empty `fileId`, a `limit` or `expiresIn` out of range, an empty or
+covers an empty `fileId` or `folderId`, an empty `createFolder()` path, a `limit` or `expiresIn` out of range, an empty or
 oversized part list, `metadata` that is not a JSON object, and, from `upload()`
 and `resumeUpload()`, an unknown option name or an option of the wrong type.
 (An unknown or invalid constructor option is a `DilnakaConfigException`.)
