@@ -1,6 +1,6 @@
 # Dilnaka PHP SDK
 
-PHP SDK for Dilnaka Storage (`https://dilnaka.storage.tsnc.tech`), version 0.3.0.
+PHP SDK for Dilnaka Storage (`https://dilnaka.storage.tsnc.tech`), version 0.4.0.
 
 The SDK never receives storage credentials. It asks Dilnaka for presigned URLs,
 sends the bytes straight to storage, and tells Dilnaka when the upload is done.
@@ -15,7 +15,7 @@ and an interrupted upload can be continued later with `resumeUpload()`.
 composer require dilnaka/dilnaka
 ```
 
-Requires PHP 8.1+ and Guzzle 7.
+Requires PHP 8.5+ and Guzzle 8.
 
 ## Configure
 

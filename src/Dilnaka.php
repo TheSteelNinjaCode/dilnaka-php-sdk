@@ -44,7 +44,7 @@ use Psr\Http\Message\StreamInterface;
  */
 class Dilnaka
 {
-    public const VERSION = '0.3.0';
+    public const VERSION = '0.4.0';
 
     /** The server accepts at most this many part numbers per presign call. */
     private const MAX_PARTS_PER_PRESIGN = 500;
